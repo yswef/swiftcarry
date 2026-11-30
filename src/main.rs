@@ -113,7 +113,14 @@ impl eframe::App for App {
                         self.add(vec![f]);
                     }
                 }
-                ui.label("or drop files here / press Ctrl+V");
+                let paused = sh.paused.load(Relaxed);
+                if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                    sh.paused.store(!paused, Relaxed);
+                }
+                if ui.button("Cancel queued").clicked() {
+                    self.eng.cancel_queued();
+                }
+                ui.label("drop files or press Ctrl+V");
             });
 
             let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
