@@ -1,0 +1,242 @@
+use crate::filter::is_junk;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    thread,
+};
+use walkdir::WalkDir;
+
+const BUF: usize = 4 << 20;
+const SYNC_EVERY: u64 = 64 << 20;
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+pub enum Policy {
+    Replace,
+    Skip,
+    Rename,
+    Resume,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cfg {
+    pub policy: Policy,
+    pub filter: bool,
+    pub organize: bool,
+    pub compress: bool,
+    pub phone: bool,
+    pub threads: usize,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Self { policy: Policy::Resume, filter: true, organize: true, compress: false, phone: false, threads: 3 }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum State {
+    Queued,
+    Copying,
+    Done,
+    Skipped,
+    Failed(String),
+}
+
+pub struct Item {
+    pub src: PathBuf,
+    pub rel: PathBuf,
+    pub size: u64,
+    pub archive: bool,
+    pub state: State,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    pub items: Mutex<Vec<Item>>,
+    queue: Mutex<VecDeque<usize>>,
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+    running: AtomicUsize,
+}
+
+#[derive(Default)]
+pub struct Engine {
+    pub sh: Arc<Shared>,
+}
+
+fn files(dir: &Path, filter: bool) -> Vec<(PathBuf, u64)> {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && !(filter && is_junk(e.path())))
+        .map(|e| (e.path().to_path_buf(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+        .collect()
+}
+
+impl Engine {
+    fn push(&self, src: PathBuf, rel: PathBuf, size: u64, archive: bool) {
+        let mut items = self.sh.items.lock().unwrap();
+        self.sh.queue.lock().unwrap().push_back(items.len());
+        self.sh.total.fetch_add(size, Relaxed);
+        items.push(Item { src, rel, size, archive, state: State::Queued });
+    }
+
+    pub fn add(&self, paths: &[PathBuf], c: &Cfg) {
+        for p in paths {
+            let Some(name) = p.file_name() else { continue };
+            if p.is_file() {
+                let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let rel = match p.parent().and_then(|d| d.file_name()) {
+                    Some(parent) if c.organize => Path::new(parent).join(name),
+                    _ => PathBuf::from(name),
+                };
+                self.push(p.clone(), rel, size, false);
+            } else if p.is_dir() {
+                let list = files(p, c.filter);
+                if c.compress {
+                    let size = list.iter().map(|f| f.1).sum();
+                    let rel = PathBuf::from(format!("{}.tar.zst", name.to_string_lossy()));
+                    self.push(p.clone(), rel, size, true);
+                } else {
+                    for (f, size) in list {
+                        let rel = Path::new(name).join(f.strip_prefix(p).unwrap());
+                        self.push(f, rel, size, false);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn skip_folder(&self, first: &std::ffi::OsStr) {
+        for it in self.sh.items.lock().unwrap().iter_mut() {
+            if it.state == State::Queued && it.rel.components().next().map(|c| c.as_os_str()) == Some(first) {
+                it.state = State::Skipped;
+                self.sh.done.fetch_add(it.size, Relaxed);
+            }
+        }
+    }
+
+    pub fn pump(&self, dest: &Path, c: &Cfg) {
+        let n = if c.phone { 1 } else { c.threads.max(1) };
+        while self.sh.running.load(Relaxed) < n && !self.sh.queue.lock().unwrap().is_empty() {
+            self.sh.running.fetch_add(1, Relaxed);
+            let (sh, d, c) = (self.sh.clone(), dest.to_path_buf(), c.clone());
+            thread::spawn(move || worker(sh, d, c));
+        }
+    }
+}
+
+fn worker(sh: Arc<Shared>, dest: PathBuf, c: Cfg) {
+    loop {
+        let Some(i) = sh.queue.lock().unwrap().pop_front() else { break };
+        let (src, rel, size, archive) = {
+            let mut items = sh.items.lock().unwrap();
+            if items[i].state != State::Queued {
+                continue;
+            }
+            items[i].state = State::Copying;
+            let x = &items[i];
+            (x.src.clone(), x.rel.clone(), x.size, x.archive)
+        };
+        let target = dest.join(&rel);
+        let r = if archive { pack(&src, &target, &sh, c.filter) } else { copy(&src, &target, size, c.policy, &sh) };
+        sh.items.lock().unwrap()[i].state = match r {
+            Ok(true) => State::Done,
+            Ok(false) => State::Skipped,
+            Err(e) => State::Failed(e.to_string()),
+        };
+    }
+    sh.running.fetch_sub(1, Relaxed);
+}
+
+fn unique(p: &Path) -> PathBuf {
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..)
+        .map(|n| p.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|c| !c.exists())
+        .unwrap()
+}
+
+fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io::Result<bool> {
+    if let Some(p) = target.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let mut target = target.to_path_buf();
+    if target.exists() {
+        match policy {
+            Policy::Skip => {
+                sh.done.fetch_add(size, Relaxed);
+                return Ok(false);
+            }
+            Policy::Resume if fs::metadata(&target)?.len() == size => {
+                sh.done.fetch_add(size, Relaxed);
+                return Ok(false);
+            }
+            Policy::Rename => target = unique(&target),
+            _ => {}
+        }
+    }
+    let mut part = target.clone().into_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let off = fs::metadata(&part).map(|m| m.len()).unwrap_or(0).min(size).saturating_sub(BUF as u64);
+    let mut r = File::open(src)?;
+    r.seek(SeekFrom::Start(off))?;
+    let mut w = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
+    w.set_len(off)?;
+    w.seek(SeekFrom::Start(off))?;
+    sh.done.fetch_add(off, Relaxed);
+    let (mut buf, mut since) = (vec![0u8; BUF], 0u64);
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        w.write_all(&buf[..n])?;
+        sh.done.fetch_add(n as u64, Relaxed);
+        since += n as u64;
+        if since >= SYNC_EVERY {
+            w.sync_data()?;
+            since = 0;
+        }
+    }
+    w.sync_all()?;
+    drop(w);
+    if target.exists() {
+        fs::remove_file(&target)?;
+    }
+    fs::rename(&part, &target)?;
+    Ok(true)
+}
+
+fn pack(src: &Path, target: &Path, sh: &Shared, filter: bool) -> io::Result<bool> {
+    if let Some(p) = target.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let enc = zstd::Encoder::new(File::create(target)?, 1)?.auto_finish();
+    let mut tb = tar::Builder::new(enc);
+    let mut names = Vec::new();
+    for (f, size) in files(src, filter) {
+        let rel = f.strip_prefix(src).unwrap();
+        tb.append_path_with_name(&f, rel)?;
+        sh.done.fetch_add(size, Relaxed);
+        names.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+    tb.finish()?;
+    let manifest = serde_json::json!({
+        "format": "swiftcarry-tar-zst-v1",
+        "name": src.file_name().map(|n| n.to_string_lossy().to_string()),
+        "files": names,
+    });
+    fs::write(target.with_extension("manifest.json"), manifest.to_string())?;
+    Ok(true)
+}
