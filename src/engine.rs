@@ -1,4 +1,4 @@
-use crate::filter::is_junk;
+use crate::{filter::is_junk, mtp::Mtp, pkg};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -33,12 +33,13 @@ pub struct Cfg {
     pub organize: bool,
     pub compress: bool,
     pub phone: bool,
+    pub pkg_data: bool,
     pub threads: usize,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Self { policy: Policy::Ask, filter: true, organize: true, compress: false, phone: false, threads: 3 }
+        Self { policy: Policy::Ask, filter: true, organize: true, compress: false, phone: false, pkg_data: true, threads: 3 }
     }
 }
 
@@ -56,6 +57,7 @@ pub struct Item {
     pub rel: PathBuf,
     pub size: u64,
     pub archive: bool,
+    pub pkg: Option<pkg::Plan>,
     pub state: State,
 }
 
@@ -89,33 +91,49 @@ fn files(dir: &Path, filter: bool) -> Vec<(PathBuf, u64)> {
 }
 
 impl Engine {
-    fn push(&self, src: PathBuf, rel: PathBuf, size: u64, archive: bool) {
+    fn push(&self, src: PathBuf, rel: PathBuf, size: u64, archive: bool, pkg: Option<pkg::Plan>) {
         let mut items = self.sh.items.lock().unwrap();
         self.sh.queue.lock().unwrap().push_back(items.len());
         self.sh.total.fetch_add(size, Relaxed);
-        items.push(Item { src, rel, size, archive, state: State::Queued });
+        items.push(Item { src, rel, size, archive, pkg, state: State::Queued });
+    }
+
+    fn fail(&self, p: &Path, msg: String) {
+        let rel = p.file_name().map(PathBuf::from).unwrap_or_default();
+        self.sh.items.lock().unwrap().push(Item { src: p.to_path_buf(), rel, size: 0, archive: false, pkg: None, state: State::Failed(msg) });
     }
 
     pub fn add(&self, paths: &[PathBuf], c: &Cfg) {
         for p in paths {
             let Some(name) = p.file_name() else { continue };
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                match pkg::plan(p, c.pkg_data) {
+                    Ok(pl) => {
+                        let rel = PathBuf::from(format!("{}.scpkg", pl.name));
+                        let size = pl.size;
+                        self.push(p.clone(), rel, size, false, Some(pl));
+                    }
+                    Err(e) => self.fail(p, e.to_string()),
+                }
+                continue;
+            }
             if p.is_file() {
                 let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                 let rel = match p.parent().and_then(|d| d.file_name()) {
                     Some(parent) if c.organize => Path::new(parent).join(name),
                     _ => PathBuf::from(name),
                 };
-                self.push(p.clone(), rel, size, false);
+                self.push(p.clone(), rel, size, false, None);
             } else if p.is_dir() {
                 let list = files(p, c.filter);
                 if c.compress {
                     let size = list.iter().map(|f| f.1).sum();
                     let rel = PathBuf::from(format!("{}.tar.zst", name.to_string_lossy()));
-                    self.push(p.clone(), rel, size, true);
+                    self.push(p.clone(), rel, size, true, None);
                 } else {
                     for (f, size) in list {
                         let rel = Path::new(name).join(f.strip_prefix(p).unwrap());
-                        self.push(f, rel, size, false);
+                        self.push(f, rel, size, false, None);
                     }
                 }
             }
@@ -141,7 +159,8 @@ impl Engine {
     }
 
     pub fn pump(&self, dest: &Path, c: &Cfg) {
-        let n = if c.phone { 1 } else { c.threads.max(1) };
+        let mtp = dest.to_string_lossy().starts_with("mtp:");
+        let n = if c.phone || mtp { 1 } else { c.threads.max(1) };
         while self.sh.running.load(Relaxed) < n && !self.sh.queue.lock().unwrap().is_empty() {
             self.sh.running.fetch_add(1, Relaxed);
             let (sh, d, c) = (self.sh.clone(), dest.to_path_buf(), c.clone());
@@ -151,22 +170,29 @@ impl Engine {
 }
 
 fn worker(sh: Arc<Shared>, dest: PathBuf, c: Cfg) {
+    let dev = dest.to_string_lossy().strip_prefix("mtp:").map(str::to_string);
+    let mut mtp: Option<Mtp> = None;
     loop {
         while sh.paused.load(Relaxed) {
             thread::sleep(std::time::Duration::from_millis(200));
         }
         let Some(i) = sh.queue.lock().unwrap().pop_front() else { break };
-        let (src, rel, size, archive) = {
+        let (src, rel, size, archive, plan) = {
             let mut items = sh.items.lock().unwrap();
             if items[i].state != State::Queued {
                 continue;
             }
             items[i].state = State::Copying;
             let x = &items[i];
-            (x.src.clone(), x.rel.clone(), x.size, x.archive)
+            (x.src.clone(), x.rel.clone(), x.size, x.archive, x.pkg.clone())
         };
-        let target = dest.join(&rel);
-        let r = if archive { pack(&src, &target, &sh, c.filter) } else { copy(&src, &target, size, c.policy, &sh) };
+        let r = match &dev {
+            None => run(&src, &dest.join(&rel), size, archive, &plan, &c, &sh),
+            Some(d) => send(d, &mut mtp, &src, &rel, size, archive, &plan, &c, &sh),
+        };
+        if r.is_err() {
+            mtp = None;
+        }
         sh.items.lock().unwrap()[i].state = match r {
             Ok(true) => State::Done,
             Ok(false) => State::Skipped,
@@ -174,6 +200,43 @@ fn worker(sh: Arc<Shared>, dest: PathBuf, c: Cfg) {
         };
     }
     sh.running.fetch_sub(1, Relaxed);
+}
+
+fn run(src: &Path, target: &Path, size: u64, archive: bool, plan: &Option<pkg::Plan>, c: &Cfg, sh: &Shared) -> io::Result<bool> {
+    match plan {
+        Some(p) => pkg::create(p, target, sh).map(|_| true),
+        None if archive => pack(src, target, sh, c.filter),
+        None => copy(src, target, size, c.policy, sh),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send(dev: &str, mtp: &mut Option<Mtp>, src: &Path, rel: &Path, size: u64, archive: bool, plan: &Option<pkg::Plan>, c: &Cfg, sh: &Shared) -> io::Result<bool> {
+    if mtp.is_none() {
+        *mtp = Some(Mtp::open(dev)?);
+    }
+    let m = mtp.as_mut().unwrap();
+    if archive || plan.is_some() {
+        let tmp = std::env::temp_dir().join("swiftcarry_stage").join(rel);
+        run(src, &tmp, size, archive, plan, c, sh)?;
+        let mut files = vec![tmp];
+        if archive {
+            files.push(files[0].with_extension("manifest.json"));
+        }
+        let mut res = Ok(true);
+        for f in &files {
+            if res.is_ok() {
+                res = m.put(f, "");
+            }
+            let _ = fs::remove_file(f);
+        }
+        res
+    } else {
+        let dir = rel.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        let ok = m.put(src, &dir)?;
+        sh.done.fetch_add(size, Relaxed);
+        Ok(ok)
+    }
 }
 
 fn unique(p: &Path) -> PathBuf {
