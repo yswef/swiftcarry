@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Condvar, Mutex,
     },
     thread,
@@ -66,6 +66,7 @@ pub struct Shared {
     pub done: AtomicU64,
     pub total: AtomicU64,
     running: AtomicUsize,
+    pub paused: AtomicBool,
     gate: Mutex<()>,
     pub pending: Mutex<Option<String>>,
     pub reply: Mutex<Option<(Policy, bool)>>,
@@ -130,6 +131,15 @@ impl Engine {
         }
     }
 
+    pub fn cancel_queued(&self) {
+        for it in self.sh.items.lock().unwrap().iter_mut() {
+            if it.state == State::Queued {
+                it.state = State::Skipped;
+                self.sh.done.fetch_add(it.size, Relaxed);
+            }
+        }
+    }
+
     pub fn pump(&self, dest: &Path, c: &Cfg) {
         let n = if c.phone { 1 } else { c.threads.max(1) };
         while self.sh.running.load(Relaxed) < n && !self.sh.queue.lock().unwrap().is_empty() {
@@ -142,6 +152,9 @@ impl Engine {
 
 fn worker(sh: Arc<Shared>, dest: PathBuf, c: Cfg) {
     loop {
+        while sh.paused.load(Relaxed) {
+            thread::sleep(std::time::Duration::from_millis(200));
+        }
         let Some(i) = sh.queue.lock().unwrap().pop_front() else { break };
         let (src, rel, size, archive) = {
             let mut items = sh.items.lock().unwrap();
@@ -222,6 +235,9 @@ fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io
     sh.done.fetch_add(off, Relaxed);
     let (mut buf, mut since) = (vec![0u8; BUF], 0u64);
     loop {
+        while sh.paused.load(Relaxed) {
+            thread::sleep(std::time::Duration::from_millis(200));
+        }
         let n = r.read(&mut buf)?;
         if n == 0 {
             break;
