@@ -3,6 +3,9 @@ mod dev;
 mod devices;
 mod engine;
 mod filter;
+mod mtp;
+mod pkg;
+mod ps;
 mod settings;
 
 use eframe::egui;
@@ -10,7 +13,7 @@ use engine::{Engine, Policy, State};
 use settings::Settings;
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::Ordering::Relaxed,
+    sync::{atomic::Ordering::Relaxed, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -34,6 +37,8 @@ struct App {
     all: bool,
     mins: String,
     deadline: Option<Instant>,
+    mtp: Arc<Mutex<Vec<String>>>,
+    status: Arc<Mutex<String>>,
 }
 
 impl App {
@@ -51,9 +56,19 @@ impl App {
             all: false,
             mins: String::new(),
             deadline: None,
+            mtp: Default::default(),
+            status: Default::default(),
         };
+        app.refresh_mtp();
         app.add(std::env::args_os().skip(1).map(PathBuf::from).collect());
         app
+    }
+
+    fn refresh_mtp(&self) {
+        let m = self.mtp.clone();
+        std::thread::spawn(move || {
+            *m.lock().unwrap() = mtp::devices().into_iter().map(|n| format!("mtp:{n}")).collect();
+        });
     }
 
     fn add(&mut self, paths: Vec<PathBuf>) {
@@ -92,13 +107,15 @@ impl eframe::App for App {
             ui.heading("SwiftCarry");
             ui.horizontal(|ui| {
                 ui.label("Target");
+                let all: Vec<String> = self.drives.iter().cloned().chain(self.mtp.lock().unwrap().clone()).collect();
                 egui::ComboBox::from_id_salt("drv").selected_text(&self.dest).show_ui(ui, |ui| {
-                    for d in self.drives.clone() {
+                    for d in all {
                         ui.selectable_value(&mut self.dest, d.clone(), d);
                     }
                 });
                 if ui.button("Refresh").clicked() {
                     self.drives = devices::removable_drives();
+                    self.refresh_mtp();
                 }
                 ui.text_edit_singleline(&mut self.dest);
             });
@@ -111,6 +128,21 @@ impl eframe::App for App {
                 if ui.button("Add folder").clicked() {
                     if let Some(f) = rfd::FileDialog::new().pick_folder() {
                         self.add(vec![f]);
+                    }
+                }
+                if ui.button("Restore game package").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("SwiftCarry package", &["scpkg"]).pick_file() {
+                        if let Some(d) = rfd::FileDialog::new().set_title("Install into folder").pick_folder() {
+                            let st = self.status.clone();
+                            *st.lock().unwrap() = "Restoring...".into();
+                            std::thread::spawn(move || {
+                                let r = match pkg::restore(&f, &d) {
+                                    Ok(p) => format!("Restored to {}", p.display()),
+                                    Err(e) => format!("Restore failed: {e}"),
+                                };
+                                *st.lock().unwrap() = r;
+                            });
+                        }
                     }
                 }
                 let paused = sh.paused.load(Relaxed);
@@ -131,6 +163,10 @@ impl eframe::App for App {
             };
             let eta = if self.speed > 0.1 { (total.saturating_sub(done) as f64 / 1048576.0 / self.speed) as u64 } else { 0 };
             ui.label(format!("{:.1} MB/s  |  ETA {}:{:02}  |  {}/{} files", self.speed, eta / 60, eta % 60, n_done, n_all));
+            let status = self.status.lock().unwrap().clone();
+            if !status.is_empty() {
+                ui.label(status);
+            }
             ui.horizontal(|ui| {
                 ui.label("Session minutes left");
                 ui.add(egui::TextEdit::singleline(&mut self.mins).desired_width(50.0));
@@ -161,6 +197,7 @@ impl eframe::App for App {
                 changed |= ui.checkbox(&mut c.organize, "Put each file inside its source folder name").changed();
                 changed |= ui.checkbox(&mut c.filter, "Ignore .ico .jpg .png desktop.ini thumbs.db").changed();
                 changed |= ui.checkbox(&mut c.phone, "Phone target (MTP): single queue").changed();
+                changed |= ui.checkbox(&mut c.pkg_data, "Include saves and user data when dropping a game shortcut").changed();
                 changed |= ui.add(egui::Slider::new(&mut c.threads, 1..=8).text("Parallel copies (USB flash)")).changed();
                 ui.horizontal(|ui| {
                     ui.label("If file exists");
