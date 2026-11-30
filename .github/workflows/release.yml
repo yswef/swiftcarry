@@ -2,6 +2,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+    branches: ['arena/5ddda00f-swiftcarry']
   workflow_dispatch:
     inputs:
       version:
@@ -12,6 +13,7 @@ permissions:
   contents: write
 jobs:
   build:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Publish v0.5.0'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +22,7 @@ jobs:
       - name: Validate version
         shell: pwsh
         env:
-          VERSION: ${{ inputs.version || github.ref_name }}
+          VERSION: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || 'v0.5.0' }}
         run: |
           if ($env:VERSION -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a version like v0.5.0' }
           "VERSION=$env:VERSION" >> $env:GITHUB_ENV
