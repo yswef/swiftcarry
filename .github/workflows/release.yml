@@ -13,7 +13,7 @@ permissions:
   contents: write
 jobs:
   build:
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Publish v0.5.0'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Publish v0.5.0')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
