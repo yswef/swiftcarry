@@ -10,3 +10,14 @@ pub fn is_junk(p: &Path) -> bool {
         Some("ico" | "jpg" | "jpeg" | "png")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filters_case_insensitively_but_keeps_other_files() {
+        assert!(is_junk(Path::new("Desktop.INI")));
+        assert!(is_junk(Path::new("image.JPEG")));
+        assert!(!is_junk(Path::new("save.dat")));
+    }
+}

@@ -86,7 +86,7 @@ impl eframe::App for App {
             i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))) || (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
         });
         if paste {
-            if let Ok(list) = clipboard_win::get_clipboard(clipboard_win::formats::FileList) {
+            if let Ok(list) = clipboard_win::get_clipboard::<Vec<String>, _>(clipboard_win::formats::FileList) {
                 self.add(list.into_iter().map(PathBuf::from).collect());
             }
         }
@@ -171,8 +171,8 @@ impl eframe::App for App {
                 ui.label("Session minutes left");
                 ui.add(egui::TextEdit::singleline(&mut self.mins).desired_width(50.0));
                 if ui.button("Start timer").clicked() {
-                    if let Ok(m) = self.mins.trim().parse::<f64>() {
-                        self.deadline = Some(Instant::now() + Duration::from_secs_f64(m * 60.0));
+                    if let Ok(m) = self.mins.trim().parse::<u32>() {
+                        self.deadline = Instant::now().checked_add(Duration::from_secs(u64::from(m) * 60));
                     }
                 }
                 if ui.button("Stop").clicked() {

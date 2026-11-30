@@ -61,6 +61,11 @@ fn safe(p: &Path) -> bool {
     p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+fn single_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
 fn rel_str(f: &Path, base: &Path) -> String {
     f.strip_prefix(base).unwrap_or(f).to_string_lossy().replace('\\', "/")
 }
@@ -195,7 +200,11 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
         e.read_to_string(&mut s)?;
         serde_json::from_str(&s)?
     };
-    if m.format != FORMAT || !safe(Path::new(&m.name)) {
+    if m.format != FORMAT || !single_name(&m.name)
+        || !safe(Path::new(&m.exe_rel)) || m.exe_rel.is_empty()
+        || (!m.work_rel.is_empty() && !safe(Path::new(&m.work_rel)))
+        || m.data.iter().any(|d| !ROOTS.contains(&d.root.as_str()) || !safe(Path::new(&d.rel)) || d.rel.is_empty())
+    {
         return Err(io::Error::other("unsupported package"));
     }
     let new_dir = parent.join(&m.name);
@@ -203,7 +212,13 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
     let mut a = open()?;
     for e in a.entries()? {
         let mut e = e?;
+        // Do not restore links or special entries: they can redirect writes outside
+        // the selected destination, even when the archive path looks harmless.
+        if !e.header().entry_type().is_file() {
+            return Err(io::Error::other("package contains a non-file entry"));
+        }
         let path = e.path()?.into_owned();
+        if !safe(&path) { return Err(io::Error::other("unsafe package path")); }
         let mut it = path.components().map(|x| x.as_os_str().to_string_lossy().to_string());
         let dest = match it.next().unwrap_or_default().as_str() {
             "app" => {
@@ -249,4 +264,18 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
     );
     let _ = ps::run(&script);
     Ok(new_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_unsafe_package_paths_and_names() {
+        assert!(safe(Path::new("saves/game")));
+        assert!(!safe(Path::new("../outside")));
+        assert!(single_name("game"));
+        assert!(!single_name("../game"));
+        assert!(!single_name("game/other"));
+        assert!(!single_name(""));
+    }
 }
