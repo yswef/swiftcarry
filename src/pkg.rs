@@ -1,0 +1,252 @@
+use crate::{engine::Shared, ps};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+    sync::atomic::Ordering::Relaxed,
+};
+use walkdir::WalkDir;
+
+const TEXT: &[&str] = &["ini", "cfg", "conf", "config", "json", "xml", "txt", "lua", "yaml", "yml", "properties", "bat", "cmd", "reg"];
+const ROOTS: &[&str] = &["LOCALAPPDATA", "APPDATA", "DOCUMENTS", "SAVEDGAMES"];
+const FORMAT: &str = "swiftcarry-app-v1";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DataDir {
+    pub root: String,
+    pub rel: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: String,
+    pub name: String,
+    pub original_dir: String,
+    pub exe_rel: String,
+    pub args: String,
+    pub work_rel: String,
+    pub patch_files: Vec<String>,
+    pub data: Vec<DataDir>,
+    pub bytes: u64,
+}
+
+#[derive(Clone)]
+pub struct Plan {
+    pub name: String,
+    pub dir: PathBuf,
+    pub exe: PathBuf,
+    pub args: String,
+    pub work: PathBuf,
+    pub data: Vec<DataDir>,
+    pub size: u64,
+}
+
+fn root(key: &str) -> PathBuf {
+    let env = |k: &str| PathBuf::from(std::env::var_os(k).unwrap_or_default());
+    let home = env("USERPROFILE");
+    match key {
+        "LOCALAPPDATA" => env("LOCALAPPDATA"),
+        "APPDATA" => env("APPDATA"),
+        "DOCUMENTS" => home.join("Documents"),
+        _ => home.join("Saved Games"),
+    }
+}
+
+fn norm(s: &str) -> String {
+    s.to_lowercase().replace([' ', '_', '-'], "")
+}
+
+fn safe(p: &Path) -> bool {
+    p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn rel_str(f: &Path, base: &Path) -> String {
+    f.strip_prefix(base).unwrap_or(f).to_string_lossy().replace('\\', "/")
+}
+
+fn dir_size(d: &Path) -> u64 {
+    WalkDir::new(d)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.metadata().map_or(0, |m| m.len()))
+        .sum::<u64>()
+}
+
+fn read_lnk(p: &Path) -> io::Result<(PathBuf, String, PathBuf)> {
+    let s = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');ConvertTo-Json -Compress @{{t=$s.TargetPath;a=$s.Arguments;w=$s.WorkingDirectory}}",
+        p.display().to_string().replace('\'', "''")
+    );
+    let v: serde_json::Value = serde_json::from_str(&ps::run(&s)?)?;
+    let g = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    Ok((PathBuf::from(g("t")), g("a"), PathBuf::from(g("w"))))
+}
+
+fn install_dir(exe: &Path) -> PathBuf {
+    const BOX: &[&str] = &["program files", "program files (x86)", "games", "common", "steamlibrary", "epic games", "gog games"];
+    let start = exe.parent().unwrap_or(exe);
+    let mut d = start;
+    while let Some(p) = d.parent() {
+        let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if BOX.contains(&n.as_str()) {
+            return d.to_path_buf();
+        }
+        d = p;
+    }
+    start.to_path_buf()
+}
+
+pub fn plan(lnk: &Path, with_data: bool) -> io::Result<Plan> {
+    let (exe, args, work) = read_lnk(lnk)?;
+    if !exe.is_file() {
+        return Err(io::Error::other("shortcut target not found (Steam and URL shortcuts are not supported)"));
+    }
+    let dir = install_dir(&exe);
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "app".into());
+    let stem = exe.file_stem().map(|n| norm(&n.to_string_lossy())).unwrap_or_default();
+    let mut size = dir_size(&dir);
+    let mut data = Vec::new();
+    if with_data {
+        for &key in ROOTS {
+            for sub in ["", "My Games"] {
+                if !sub.is_empty() && key != "DOCUMENTS" {
+                    continue;
+                }
+                let Ok(rd) = fs::read_dir(root(key).join(sub)) else { continue };
+                for e in rd.flatten() {
+                    let n = norm(&e.file_name().to_string_lossy());
+                    if e.path().is_dir() && (n == norm(&name) || n == stem) {
+                        data.push(DataDir { root: key.into(), rel: Path::new(sub).join(e.file_name()).to_string_lossy().to_string() });
+                        size += dir_size(&e.path());
+                    }
+                }
+            }
+        }
+    }
+    Ok(Plan { name, dir, exe, args, work, data, size })
+}
+
+pub fn create(p: &Plan, target: &Path, sh: &Shared) -> io::Result<()> {
+    if let Some(d) = target.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let orig = p.dir.to_string_lossy().to_string();
+    let lo = orig.to_lowercase();
+    let list: Vec<PathBuf> = WalkDir::new(&p.dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .collect();
+    let patch: Vec<String> = list
+        .iter()
+        .filter(|f| {
+            f.extension().and_then(|e| e.to_str()).is_some_and(|e| TEXT.contains(&e.to_lowercase().as_str()))
+                && fs::metadata(f).is_ok_and(|m| m.len() < (2u64 << 20))
+                && fs::read_to_string(f).is_ok_and(|s| s.to_lowercase().contains(&lo))
+        })
+        .map(|f| rel_str(f, &p.dir))
+        .collect();
+    let m = Manifest {
+        format: FORMAT.into(),
+        name: p.name.clone(),
+        original_dir: orig,
+        exe_rel: rel_str(&p.exe, &p.dir),
+        args: p.args.clone(),
+        work_rel: p.work.strip_prefix(&p.dir).map(|w| w.to_string_lossy().to_string()).unwrap_or_default(),
+        patch_files: patch,
+        data: p.data.clone(),
+        bytes: p.size,
+    };
+    let part = target.with_extension("scpkg.part");
+    let mut enc = zstd::Encoder::new(File::create(&part)?, 1)?;
+    enc.multithread(std::thread::available_parallelism().map_or(2, |n| n.get() as u32))?;
+    let mut tb = tar::Builder::new(enc.auto_finish());
+    let js = serde_json::to_vec_pretty(&m)?;
+    let mut h = tar::Header::new_gnu();
+    h.set_size(js.len() as u64);
+    h.set_mode(0o644);
+    tb.append_data(&mut h, "manifest.json", &js[..])?;
+    for f in &list {
+        tb.append_path_with_name(f, Path::new("app").join(f.strip_prefix(&p.dir).unwrap_or(f)))?;
+        sh.done.fetch_add(fs::metadata(f).map_or(0, |m| m.len()), Relaxed);
+    }
+    for (i, d) in p.data.iter().enumerate() {
+        let base = root(&d.root).join(&d.rel);
+        for e in WalkDir::new(&base).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()) {
+            let name = Path::new("data").join(i.to_string()).join(e.path().strip_prefix(&base).unwrap_or(e.path()));
+            tb.append_path_with_name(e.path(), name)?;
+            sh.done.fetch_add(e.metadata().map_or(0, |m| m.len()), Relaxed);
+        }
+    }
+    tb.finish()?;
+    drop(tb);
+    fs::rename(&part, target)
+}
+
+pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
+    let open = || -> io::Result<_> { Ok(tar::Archive::new(zstd::Decoder::new(File::open(pkg)?)?)) };
+    let m: Manifest = {
+        let mut a = open()?;
+        let mut e = a.entries()?.next().ok_or_else(|| io::Error::other("empty package"))??;
+        let mut s = String::new();
+        e.read_to_string(&mut s)?;
+        serde_json::from_str(&s)?
+    };
+    if m.format != FORMAT || !safe(Path::new(&m.name)) {
+        return Err(io::Error::other("unsupported package"));
+    }
+    let new_dir = parent.join(&m.name);
+    fs::create_dir_all(&new_dir)?;
+    let mut a = open()?;
+    for e in a.entries()? {
+        let mut e = e?;
+        let path = e.path()?.into_owned();
+        let mut it = path.components().map(|x| x.as_os_str().to_string_lossy().to_string());
+        let dest = match it.next().unwrap_or_default().as_str() {
+            "app" => {
+                let rest: PathBuf = it.collect();
+                safe(&rest).then(|| new_dir.join(rest))
+            }
+            "data" => {
+                let i: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+                let rest: PathBuf = it.collect();
+                m.data.get(i).filter(|_| safe(&rest)).map(|d| root(&d.root).join(&d.rel).join(&rest))
+            }
+            _ => None,
+        };
+        if let Some(d) = dest {
+            if let Some(pp) = d.parent() {
+                fs::create_dir_all(pp)?;
+            }
+            e.unpack(&d)?;
+        }
+    }
+    let new = new_dir.to_string_lossy().to_string();
+    let old = m.original_dir.clone();
+    for f in m.patch_files.iter().filter(|f| safe(Path::new(f))) {
+        let p = new_dir.join(f);
+        if let Ok(s) = fs::read_to_string(&p) {
+            let t = s
+                .replace(&old.replace('\\', "\\\\"), &new.replace('\\', "\\\\"))
+                .replace(&old, &new)
+                .replace(&old.replace('\\', "/"), &new.replace('\\', "/"));
+            if t != s {
+                fs::write(&p, t)?;
+            }
+        }
+    }
+    let q = |s: &str| s.replace('\'', "''");
+    let script = format!(
+        "$d=[Environment]::GetFolderPath('Desktop');$s=(New-Object -ComObject WScript.Shell).CreateShortcut($d+'\\{}.lnk');$s.TargetPath='{}';$s.Arguments='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
+        q(&m.name),
+        q(&new_dir.join(&m.exe_rel).display().to_string()),
+        q(&m.args),
+        q(&new_dir.join(&m.work_rel).display().to_string()),
+        q(&new_dir.join(&m.exe_rel).display().to_string()),
+    );
+    let _ = ps::run(&script);
+    Ok(new_dir)
+}
