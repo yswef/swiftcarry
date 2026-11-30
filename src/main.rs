@@ -31,6 +31,9 @@ struct App {
     dev_out: String,
     tick: (Instant, u64),
     speed: f64,
+    all: bool,
+    mins: String,
+    deadline: Option<Instant>,
 }
 
 impl App {
@@ -45,6 +48,9 @@ impl App {
             dev_out: String::new(),
             tick: (Instant::now(), 0),
             speed: 0.0,
+            all: false,
+            mins: String::new(),
+            deadline: None,
         };
         app.add(std::env::args_os().skip(1).map(PathBuf::from).collect());
         app
@@ -118,6 +124,29 @@ impl eframe::App for App {
             };
             let eta = if self.speed > 0.1 { (total.saturating_sub(done) as f64 / 1048576.0 / self.speed) as u64 } else { 0 };
             ui.label(format!("{:.1} MB/s  |  ETA {}:{:02}  |  {}/{} files", self.speed, eta / 60, eta % 60, n_done, n_all));
+            ui.horizontal(|ui| {
+                ui.label("Session minutes left");
+                ui.add(egui::TextEdit::singleline(&mut self.mins).desired_width(50.0));
+                if ui.button("Start timer").clicked() {
+                    if let Ok(m) = self.mins.trim().parse::<f64>() {
+                        self.deadline = Some(Instant::now() + Duration::from_secs_f64(m * 60.0));
+                    }
+                }
+                if ui.button("Stop").clicked() {
+                    self.deadline = None;
+                }
+            });
+            if let Some(d) = self.deadline {
+                let left = d.saturating_duration_since(Instant::now()).as_secs();
+                let msg = format!("Session {}:{:02} left | copy needs {}:{:02}", left / 60, left % 60, eta / 60, eta % 60);
+                if n_all > n_done && eta > left {
+                    let fit = self.speed * left as f64;
+                    ui.colored_label(egui::Color32::from_rgb(230, 70, 60), format!("{msg} | will NOT finish, about {fit:.0} MB fit"));
+                } else {
+                    ui.label(msg);
+                }
+            }
+
             let mut changed = false;
             egui::CollapsingHeader::new("Settings").show(ui, |ui| {
                 let c = &mut self.cfg.cfg;
@@ -128,12 +157,13 @@ impl eframe::App for App {
                 changed |= ui.add(egui::Slider::new(&mut c.threads, 1..=8).text("Parallel copies (USB flash)")).changed();
                 ui.horizontal(|ui| {
                     ui.label("If file exists");
-                    for (p, n) in [(Policy::Resume, "Resume"), (Policy::Replace, "Replace"), (Policy::Skip, "Skip"), (Policy::Rename, "Rename")] {
+                    for (p, n) in [(Policy::Ask, "Ask"), (Policy::Resume, "Resume"), (Policy::Replace, "Replace"), (Policy::Skip, "Skip"), (Policy::Rename, "Rename")] {
                         changed |= ui.selectable_value(&mut c.policy, p, n).changed();
                     }
                 });
             });
             if changed {
+                *sh.all.lock().unwrap() = None;
                 self.cfg.save();
             }
 
@@ -178,6 +208,21 @@ impl eframe::App for App {
                 self.eng.skip_folder(&f);
             }
         });
+        let pending = sh.pending.lock().unwrap().clone();
+        if let Some(name) = pending {
+            egui::Window::new("File already exists").collapsible(false).show(ctx, |ui| {
+                ui.label(name);
+                ui.checkbox(&mut self.all, "Apply to all");
+                ui.horizontal(|ui| {
+                    for (p, n) in [(Policy::Replace, "Replace"), (Policy::Skip, "Skip"), (Policy::Rename, "Rename"), (Policy::Resume, "Resume")] {
+                        if ui.button(n).clicked() {
+                            *sh.reply.lock().unwrap() = Some((p, self.all));
+                            sh.cv.notify_one();
+                        }
+                    }
+                });
+            });
+        }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
