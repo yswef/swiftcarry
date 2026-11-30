@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
 };
@@ -18,6 +18,7 @@ const SYNC_EVERY: u64 = 64 << 20;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
 pub enum Policy {
+    Ask,
     Replace,
     Skip,
     Rename,
@@ -37,7 +38,7 @@ pub struct Cfg {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Self { policy: Policy::Resume, filter: true, organize: true, compress: false, phone: false, threads: 3 }
+        Self { policy: Policy::Ask, filter: true, organize: true, compress: false, phone: false, threads: 3 }
     }
 }
 
@@ -65,6 +66,11 @@ pub struct Shared {
     pub done: AtomicU64,
     pub total: AtomicU64,
     running: AtomicUsize,
+    gate: Mutex<()>,
+    pub pending: Mutex<Option<String>>,
+    pub reply: Mutex<Option<(Policy, bool)>>,
+    pub cv: Condvar,
+    pub all: Mutex<Option<Policy>>,
 }
 
 #[derive(Default)]
@@ -166,11 +172,30 @@ fn unique(p: &Path) -> PathBuf {
         .unwrap()
 }
 
+fn ask(sh: &Shared, name: String) -> Policy {
+    let _gate = sh.gate.lock().unwrap();
+    if let Some(p) = *sh.all.lock().unwrap() {
+        return p;
+    }
+    *sh.pending.lock().unwrap() = Some(name);
+    let mut r = sh.reply.lock().unwrap();
+    while r.is_none() {
+        r = sh.cv.wait(r).unwrap();
+    }
+    let (p, all) = r.take().unwrap();
+    *sh.pending.lock().unwrap() = None;
+    if all {
+        *sh.all.lock().unwrap() = Some(p);
+    }
+    p
+}
+
 fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io::Result<bool> {
     if let Some(p) = target.parent() {
         fs::create_dir_all(p)?;
     }
     let mut target = target.to_path_buf();
+    let policy = if policy == Policy::Ask && target.exists() { ask(sh, target.display().to_string()) } else { policy };
     if target.exists() {
         match policy {
             Policy::Skip => {
