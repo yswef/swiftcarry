@@ -9,7 +9,7 @@ build = "build.rs"
 eframe = "0.29"
 rfd = "0.15"
 walkdir = "2"
-zstd = "0.13"
+zstd = { version = "0.13", features = ["zstdmt"] }
 tar = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
