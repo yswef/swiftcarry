@@ -1,0 +1,183 @@
+#![windows_subsystem = "windows"]
+mod dev;
+mod devices;
+mod engine;
+mod filter;
+mod settings;
+
+use eframe::egui;
+use engine::{Engine, Policy, State};
+use settings::Settings;
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
+};
+
+fn main() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([780.0, 600.0]).with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("SwiftCarry", opts, Box::new(|_| Ok(Box::new(App::new()))))
+}
+
+struct App {
+    eng: Engine,
+    cfg: Settings,
+    dest: String,
+    drives: Vec<String>,
+    pin: String,
+    dev_out: String,
+    tick: (Instant, u64),
+    speed: f64,
+}
+
+impl App {
+    fn new() -> Self {
+        let drives = devices::removable_drives();
+        let mut app = App {
+            eng: Engine::default(),
+            cfg: Settings::load(),
+            dest: drives.first().cloned().unwrap_or_default(),
+            drives,
+            pin: String::new(),
+            dev_out: String::new(),
+            tick: (Instant::now(), 0),
+            speed: 0.0,
+        };
+        app.add(std::env::args_os().skip(1).map(PathBuf::from).collect());
+        app
+    }
+
+    fn add(&mut self, paths: Vec<PathBuf>) {
+        self.eng.add(&paths, &self.cfg.cfg);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() {
+            self.add(dropped);
+        }
+        let paste = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))) || (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+        });
+        if paste {
+            if let Ok(list) = clipboard_win::get_clipboard(clipboard_win::formats::FileList) {
+                self.add(list.into_iter().map(PathBuf::from).collect());
+            }
+        }
+        if !self.dest.is_empty() {
+            self.eng.pump(Path::new(&self.dest), &self.cfg.cfg);
+        }
+
+        let sh = self.eng.sh.clone();
+        let (done, total) = (sh.done.load(Relaxed), sh.total.load(Relaxed));
+        let dt = self.tick.0.elapsed().as_secs_f64();
+        if dt > 0.5 {
+            let inst = done.saturating_sub(self.tick.1) as f64 / dt / 1048576.0;
+            self.speed = self.speed * 0.5 + inst * 0.5;
+            self.tick = (Instant::now(), done);
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("SwiftCarry");
+            ui.horizontal(|ui| {
+                ui.label("Target");
+                egui::ComboBox::from_id_salt("drv").selected_text(&self.dest).show_ui(ui, |ui| {
+                    for d in self.drives.clone() {
+                        ui.selectable_value(&mut self.dest, d.clone(), d);
+                    }
+                });
+                if ui.button("Refresh").clicked() {
+                    self.drives = devices::removable_drives();
+                }
+                ui.text_edit_singleline(&mut self.dest);
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Add files").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().pick_files() {
+                        self.add(f);
+                    }
+                }
+                if ui.button("Add folder").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                        self.add(vec![f]);
+                    }
+                }
+                ui.label("or drop files here / press Ctrl+V");
+            });
+
+            let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+            ui.add(egui::ProgressBar::new(frac).show_percentage());
+            let (n_done, n_all) = {
+                let it = sh.items.lock().unwrap();
+                (it.iter().filter(|i| matches!(i.state, State::Done | State::Skipped)).count(), it.len())
+            };
+            let eta = if self.speed > 0.1 { (total.saturating_sub(done) as f64 / 1048576.0 / self.speed) as u64 } else { 0 };
+            ui.label(format!("{:.1} MB/s  |  ETA {}:{:02}  |  {}/{} files", self.speed, eta / 60, eta % 60, n_done, n_all));
+            let mut changed = false;
+            egui::CollapsingHeader::new("Settings").show(ui, |ui| {
+                let c = &mut self.cfg.cfg;
+                changed |= ui.checkbox(&mut c.compress, "Compressed mode (tar + zstd per folder)").changed();
+                changed |= ui.checkbox(&mut c.organize, "Put each file inside its source folder name").changed();
+                changed |= ui.checkbox(&mut c.filter, "Ignore .ico .jpg .png desktop.ini thumbs.db").changed();
+                changed |= ui.checkbox(&mut c.phone, "Phone target (MTP): single queue").changed();
+                changed |= ui.add(egui::Slider::new(&mut c.threads, 1..=8).text("Parallel copies (USB flash)")).changed();
+                ui.horizontal(|ui| {
+                    ui.label("If file exists");
+                    for (p, n) in [(Policy::Resume, "Resume"), (Policy::Replace, "Replace"), (Policy::Skip, "Skip"), (Policy::Rename, "Rename")] {
+                        changed |= ui.selectable_value(&mut c.policy, p, n).changed();
+                    }
+                });
+            });
+            if changed {
+                self.cfg.save();
+            }
+
+            egui::CollapsingHeader::new("Developer").show(ui, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.pin).password(true).hint_text("PIN"));
+                if self.pin == self.cfg.pin {
+                    ui.horizontal(|ui| {
+                        if ui.button("Benchmark target").clicked() {
+                            self.dev_out = match dev::speed(Path::new(&self.dest)) {
+                                Ok((w, r)) => format!("write {w:.1} MB/s, read {r:.1} MB/s (read may be cached)"),
+                                Err(e) => e.to_string(),
+                            };
+                        }
+                        if ui.button("Environment report").clicked() {
+                            self.dev_out = dev::report(Path::new(&self.dest));
+                        }
+                    });
+                    ui.monospace(&self.dev_out);
+                }
+            });
+
+            ui.separator();
+            let mut skip = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for it in sh.items.lock().unwrap().iter() {
+                    ui.horizontal(|ui| {
+                        let s = match &it.state {
+                            State::Queued => "queued".to_string(),
+                            State::Copying => "copying".into(),
+                            State::Done => "done".into(),
+                            State::Skipped => "skipped".into(),
+                            State::Failed(e) => format!("failed: {e}"),
+                        };
+                        ui.label(format!("[{s}] {}", it.rel.display()));
+                        if it.state == State::Queued && ui.small_button("Skip folder").clicked() {
+                            skip = it.rel.components().next().map(|c| c.as_os_str().to_owned());
+                        }
+                    });
+                }
+            });
+            if let Some(f) = skip {
+                self.eng.skip_folder(&f);
+            }
+        });
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
