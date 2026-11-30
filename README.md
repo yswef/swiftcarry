@@ -26,7 +26,11 @@ Ultra-light portable Windows file copier for LAN and internet cafes. Single `.ex
 ```
 git tag v0.5.0 && git push origin v0.5.0
 ```
-GitHub Actions builds `SwiftCarry-<tag>-x64.exe` with a SHA-256 file and publishes it.
+A maintainer can also run the Release workflow manually on the desired branch with a version such as `v0.5.0`; it creates the tag at that commit when publishing. GitHub Actions runs Windows tests, builds `SwiftCarry-<tag>-x64.exe` with a SHA-256 file and publishes both to GitHub Releases. A tag alone does not create a release if the build fails. Review the Release workflow logs if assets are missing.
+
+For testing before publishing, push the working branch and open **Actions → Windows checks**. A successful run provides the `SwiftCarry-windows-x64` artifact containing the executable. Branch builds do not publish releases. To publish a fixed version, merge the changes and push a new version tag; existing tags still point to their original commit. Verify the download in PowerShell with `Get-FileHash .\SwiftCarry-<tag>-x64.exe -Algorithm SHA256` and compare it to the `.sha256` file.
+
+Resume verifies the retained `.part` prefix against the source before reusing it. Benchmarks create a temporary directory under the chosen target and need enough free space (about 64 MiB); read speed can be served from cache. Test transfers with disposable copies first, especially MTP and game-package restores.
 
 ## Limits
 - Phone transfer and game shortcuts use the Windows shell through PowerShell; if the cafe blocks PowerShell they are unavailable.

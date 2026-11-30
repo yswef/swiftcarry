@@ -270,6 +270,10 @@ fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io
     if let Some(p) = target.parent() {
         fs::create_dir_all(p)?;
     }
+    // Never replace the source when it is also the selected destination.
+    if target.exists() && fs::canonicalize(src)? == fs::canonicalize(target)? {
+        return Err(io::Error::other("source and destination are the same file"));
+    }
     let mut target = target.to_path_buf();
     let policy = if policy == Policy::Ask && target.exists() { ask(sh, target.display().to_string()) } else { policy };
     if target.exists() {
@@ -289,7 +293,13 @@ fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io
     let mut part = target.clone().into_os_string();
     part.push(".part");
     let part = PathBuf::from(part);
-    let off = fs::metadata(&part).map(|m| m.len()).unwrap_or(0).min(size).saturating_sub(BUF as u64);
+    if part.exists() && fs::canonicalize(src)? == fs::canonicalize(&part)? {
+        return Err(io::Error::other("source is the destination partial file"));
+    }
+    // A leftover part may belong to an older or entirely different source.
+    // Only reuse it after checking every byte of the retained prefix.
+    let candidate = fs::metadata(&part).map(|m| m.len()).unwrap_or(0).min(size).saturating_sub(BUF as u64);
+    let off = if candidate > 0 && matching_prefix(src, &part, candidate)? { candidate } else { 0 };
     let mut r = File::open(src)?;
     r.seek(SeekFrom::Start(off))?;
     let mut w = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
@@ -322,6 +332,19 @@ fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io
     Ok(true)
 }
 
+fn matching_prefix(src: &Path, part: &Path, mut remaining: u64) -> io::Result<bool> {
+    let (mut source, mut partial) = (File::open(src)?, File::open(part)?);
+    let (mut a, mut b) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    while remaining > 0 {
+        let n = remaining.min(a.len() as u64) as usize;
+        source.read_exact(&mut a[..n])?;
+        partial.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] { return Ok(false); }
+        remaining -= n as u64;
+    }
+    Ok(true)
+}
+
 fn pack(src: &Path, target: &Path, sh: &Shared, filter: bool) -> io::Result<bool> {
     if let Some(p) = target.parent() {
         fs::create_dir_all(p)?;
@@ -343,4 +366,21 @@ fn pack(src: &Path, target: &Path, sh: &Shared, filter: bool) -> io::Result<bool
     });
     fs::write(target.with_extension("manifest.json"), manifest.to_string())?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prefix_comparison_detects_stale_parts() {
+        let dir = std::env::temp_dir().join(format!("swiftcarry-prefix-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source");
+        let part = dir.join("partial");
+        fs::write(&src, b"abcdef").unwrap();
+        fs::write(&part, b"abcxyz").unwrap();
+        assert!(matching_prefix(&src, &part, 3).unwrap());
+        assert!(!matching_prefix(&src, &part, 6).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

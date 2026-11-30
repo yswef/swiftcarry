@@ -1,12 +1,32 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
+// Benchmarks must never overwrite or remove existing user files.
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(dir: &Path) -> io::Result<Self> {
+        for n in 0..1000 {
+            let path = dir.join(format!(".swiftcarry-bench-{}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create benchmark directory"))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
 pub fn speed(dir: &Path) -> io::Result<(f64, f64)> {
-    let f = dir.join(".sc_bench");
+    let scratch = Scratch::new(dir)?;
+    let f = scratch.0.join("data");
     let chunk = vec![0xA5u8; 1 << 20];
     let t = Instant::now();
     {
@@ -22,25 +42,30 @@ pub fn speed(dir: &Path) -> io::Result<(f64, f64)> {
     let mut b = vec![0u8; 1 << 20];
     while r.read(&mut b)? > 0 {}
     let read = 64.0 / t.elapsed().as_secs_f64();
-    fs::remove_file(&f)?;
+    drop(r);
     Ok((write, read))
 }
 
 fn small_files_ms(dir: &Path) -> io::Result<f64> {
-    let d = dir.join(".sc_small");
-    fs::create_dir_all(&d)?;
+    let scratch = Scratch::new(dir)?;
+    let d = &scratch.0;
     let t = Instant::now();
     for i in 0..200 {
         fs::write(d.join(i.to_string()), [0u8; 4096])?;
     }
     let ms = t.elapsed().as_secs_f64() * 1000.0 / 200.0;
-    fs::remove_dir_all(&d)?;
     Ok(ms)
 }
 
 pub fn report(dir: &Path) -> String {
-    let (w, r) = speed(dir).unwrap_or((0.0, 0.0));
-    let ms = small_files_ms(dir).unwrap_or(0.0);
+    let (w, r) = match speed(dir) {
+        Ok(result) => result,
+        Err(e) => return format!("Benchmark failed: {e}"),
+    };
+    let ms = match small_files_ms(dir) {
+        Ok(result) => result,
+        Err(e) => return format!("Small-file test failed: {e}"),
+    };
     let port = if w >= 100.0 { "USB 3.x or fast disk" } else if w >= 15.0 { "likely USB 2.0" } else { "slow flash or bad port" };
     let unc = dir.to_string_lossy().starts_with("\\\\");
     let mut tips = Vec::new();
