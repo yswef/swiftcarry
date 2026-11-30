@@ -1,0 +1,24 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Package
+        run: |
+          Copy-Item target\release\swiftcarry.exe "SwiftCarry-${{ github.ref_name }}-x64.exe"
+          (Get-FileHash "SwiftCarry-${{ github.ref_name }}-x64.exe").Hash | Out-File "SwiftCarry-${{ github.ref_name }}-x64.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            SwiftCarry-*.exe
+            SwiftCarry-*.sha256
+          generate_release_notes: true
