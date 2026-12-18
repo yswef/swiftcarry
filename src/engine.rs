@@ -196,10 +196,29 @@ fn worker(sh: Arc<Shared>, dest: PathBuf, c: Cfg) {
         sh.items.lock().unwrap()[i].state = match r {
             Ok(true) => State::Done,
             Ok(false) => State::Skipped,
-            Err(e) => State::Failed(e.to_string()),
+            Err(e) => State::Failed(explain_io_error(&e)),
         };
     }
     sh.running.fetch_sub(1, Relaxed);
+}
+
+/// Add actionable context to Windows storage errors without attempting a repair.
+/// In particular, ERROR_VOLUME_DIRTY (6851 / HRESULT 0x80071AC3) requires a
+/// filesystem check; silently retrying or formatting could put user data at risk.
+fn explain_io_error(error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(6851) => format!(
+            "{} (Windows 0x80071AC3: the volume is marked dirty). Stop writes, safely eject and reconnect it, back up readable files, then run `chkdsk X: /f` from an elevated Command Prompt, replacing X with the drive letter. Check the USB port/drive if it returns.",
+            error
+        ),
+        Some(21 | 1167) => format!(
+            "{} (the drive is not ready or was disconnected). Reconnect it, try another port/cable, refresh targets, and retry.",
+            error
+        ),
+        Some(112) => format!("{} (not enough free space on the destination).", error),
+        Some(code) => format!("{} (Windows error 0x{:X}).", error, code as u32),
+        None => error.to_string(),
+    }
 }
 
 fn run(src: &Path, target: &Path, size: u64, archive: bool, plan: &Option<pkg::Plan>, c: &Cfg, sh: &Shared) -> io::Result<bool> {
@@ -325,11 +344,33 @@ fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io
     }
     w.sync_all()?;
     drop(w);
-    if target.exists() {
-        fs::remove_file(&target)?;
-    }
-    fs::rename(&part, &target)?;
+    // Commit the completed copy. std::fs::rename cannot replace an existing
+    // destination on Windows, so use the native replace-existing operation when
+    // needed. Unlike remove-then-rename, a failed commit never deletes the old
+    // destination first.
+    replace_completed_file(&part, &target)?;
     Ok(true)
+}
+
+#[cfg(windows)]
+fn replace_completed_file(part: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+
+    let part_w: Vec<u16> = part.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target_w: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let ok = unsafe { MoveFileExW(part_w.as_ptr(), target_w.as_ptr(), flags) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_completed_file(part: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(part, target)
 }
 
 fn matching_prefix(src: &Path, part: &Path, mut remaining: u64) -> io::Result<bool> {
@@ -382,5 +423,14 @@ mod tests {
         assert!(matching_prefix(&src, &part, 3).unwrap());
         assert!(!matching_prefix(&src, &part, 6).unwrap());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dirty_volume_error_has_safe_actionable_advice() {
+        let error = io::Error::from_raw_os_error(6851);
+        let message = explain_io_error(&error);
+        assert!(message.contains("0x80071AC3"));
+        assert!(message.contains("chkdsk X: /f"));
+        assert!(message.contains("back up"));
     }
 }

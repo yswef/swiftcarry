@@ -2,6 +2,8 @@
 
 Ultra-light portable Windows file copier for LAN and internet cafes. Single `.exe`, no installer, no admin rights.
 
+**Windows compatibility:** the Windows release build selects getrandom's `windows_legacy` backend (`RtlGenRandom`) so it does not import the `ProcessPrng` entry point that is missing from older Windows 10 installations. Windows 10 should therefore launch without requiring the May 2019 update solely for this RNG API. Do not copy DLLs from another PC; if the error remains on a rebuilt release, check that the distributed executable came from the latest Windows workflow and repair Windows system files.
+
 ## Repository settings
 
 | Field | Value |
@@ -30,7 +32,9 @@ A maintainer can also run the Release workflow manually on the desired branch wi
 
 For testing before publishing, push the working branch and open **Actions → Windows checks**. A successful run provides the `SwiftCarry-windows-x64` artifact containing the executable. Branch builds do not publish releases. To publish a fixed version, merge the changes and push a new version tag; existing tags still point to their original commit. Verify the download in PowerShell with `Get-FileHash .\SwiftCarry-<tag>-x64.exe -Algorithm SHA256` and compare it to the `.sha256` file.
 
-Resume verifies the retained `.part` prefix against the source before reusing it. Benchmarks create a temporary directory under the chosen target and need enough free space (about 64 MiB); read speed can be served from cache. Test transfers with disposable copies first, especially MTP and game-package restores.
+Resume verifies the retained `.part` prefix against the source before reusing it. Replacing a destination keeps the old file until the verified copy is ready to commit. Mounted removable, fixed, and mapped-network drive letters are available as targets; the editable target field also accepts any writable folder. The app auto-selects only a removable drive (never the internal system disk). Benchmarks create a temporary directory under the chosen target and need enough free space (about 64 MiB); read speed can be served from cache. Test transfers with disposable copies first, especially MTP and game-package restores.
+
+If Windows reports `0x80071AC3` (the volume is dirty), SwiftCarry will preserve the partial copy and show recovery steps; it will not auto-run `chkdsk` or format a device. Stop other writes, safely eject/reconnect, back up readable files, then run `chkdsk X: /f` from an elevated Command Prompt if needed (substitute the actual drive letter). Repeated failures can indicate filesystem damage or a failing flash drive. No application can safely repair every hardware or filesystem failure automatically.
 
 ## Limits
 - Phone transfer and game shortcuts use the Windows shell through PowerShell; if the cafe blocks PowerShell they are unavailable.

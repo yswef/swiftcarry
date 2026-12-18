@@ -43,11 +43,11 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let drives = devices::removable_drives();
+        let drives = devices::target_drives();
         let mut app = App {
             eng: Engine::default(),
             cfg: Settings::load(),
-            dest: drives.first().cloned().unwrap_or_default(),
+            dest: devices::removable_drives().first().cloned().unwrap_or_default(),
             drives,
             pin: String::new(),
             dev_out: String::new(),
@@ -106,7 +106,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("SwiftCarry");
             ui.horizontal(|ui| {
-                ui.label("Target");
+                ui.label("Target drive / folder");
                 let all: Vec<String> = self.drives.iter().cloned().chain(self.mtp.lock().unwrap().clone()).collect();
                 egui::ComboBox::from_id_salt("drv").selected_text(&self.dest).show_ui(ui, |ui| {
                     for d in all {
@@ -114,10 +114,19 @@ impl eframe::App for App {
                     }
                 });
                 if ui.button("Refresh").clicked() {
-                    self.drives = devices::removable_drives();
+                    self.drives = devices::target_drives();
+                    if self.dest.is_empty() {
+                        self.dest = devices::removable_drives().first().cloned().unwrap_or_default();
+                    }
                     self.refresh_mtp();
                 }
                 ui.text_edit_singleline(&mut self.dest);
+            });
+            egui::CollapsingHeader::new("USB / disk error help").show(ui, |ui| {
+                ui.label("A dirty-volume error (0x80071AC3) is reported by Windows; SwiftCarry cannot safely repair a failing drive automatically.");
+                ui.label("Stop other file operations, safely eject and reconnect the drive, then back up any readable files.");
+                ui.label("If the error remains, open Command Prompt as administrator and run: chkdsk X: /f (replace X with the drive letter). This may require dismounting the volume.");
+                ui.label("For repeated errors, try another USB port/cable/computer. Do not format the drive unless you have a verified backup.");
             });
             ui.horizontal(|ui| {
                 if ui.button("Add files").clicked() {
