@@ -14,7 +14,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Compile and run tests
-        run: cargo test --all-targets
+        shell: pwsh
+        run: |
+          cargo test --all-targets 2>&1 | Tee-Object -FilePath cargo-test.log
+          $result = $LASTEXITCODE
+          if ($result -ne 0) {
+            $tail = (Get-Content cargo-test.log -Tail 60) -join ' | '
+            "## Cargo test failure`n````text`n$tail`n````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            Write-Output "::error title=Cargo test diagnostics::$tail"
+            exit $result
+          }
       - name: Build release executable
         run: cargo build --release
       - name: Save executable for testing
