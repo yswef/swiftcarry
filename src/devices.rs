@@ -28,7 +28,7 @@ pub fn removable_drives() -> Vec<String> {
         .into_iter()
         .filter(|root| {
             let w: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
-            unsafe { GetDriveTypeW(w.as_ptr()) } == DRIVE_REMOVABLE
+            (unsafe { GetDriveTypeW(w.as_ptr()) }) == DRIVE_REMOVABLE
         })
         .collect()
 }
