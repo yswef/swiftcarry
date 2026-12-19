@@ -387,26 +387,47 @@ fn matching_prefix(src: &Path, part: &Path, mut remaining: u64) -> io::Result<bo
 }
 
 fn pack(src: &Path, target: &Path, sh: &Shared, filter: bool) -> io::Result<bool> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     if let Some(p) = target.parent() {
         fs::create_dir_all(p)?;
     }
-    let enc = zstd::Encoder::new(File::create(target)?, 1)?.auto_finish();
-    let mut tb = tar::Builder::new(enc);
-    let mut names = Vec::new();
-    for (f, size) in files(src, filter) {
-        let rel = f.strip_prefix(src).unwrap();
-        tb.append_path_with_name(&f, rel)?;
-        sh.done.fetch_add(size, Relaxed);
-        names.push(rel.to_string_lossy().replace('\\', "/"));
+    // Build both outputs under private temporary names so failed compression
+    // cannot leave a truncated archive that appears to be complete.
+    let id = NEXT.fetch_add(1, Relaxed);
+    let suffix = format!(".{}.{}.part", std::process::id(), id);
+    let mut archive_part = target.as_os_str().to_os_string();
+    archive_part.push(&suffix);
+    let archive_part = PathBuf::from(archive_part);
+    let manifest = target.with_extension("manifest.json");
+    let mut manifest_part = manifest.as_os_str().to_os_string();
+    manifest_part.push(&suffix);
+    let manifest_part = PathBuf::from(manifest_part);
+    let result = (|| {
+        let enc = zstd::Encoder::new(File::create(&archive_part)?, 1)?.auto_finish();
+        let mut tb = tar::Builder::new(enc);
+        let mut names = Vec::new();
+        for (f, size) in files(src, filter) {
+            let rel = f.strip_prefix(src).unwrap();
+            tb.append_path_with_name(&f, rel)?;
+            sh.done.fetch_add(size, Relaxed);
+            names.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+        tb.finish()?;
+        let value = serde_json::json!({
+            "format": "swiftcarry-tar-zst-v1",
+            "name": src.file_name().map(|n| n.to_string_lossy().to_string()),
+            "files": names,
+        });
+        fs::write(&manifest_part, value.to_string())?;
+        replace_completed_file(&archive_part, target)?;
+        replace_completed_file(&manifest_part, &manifest)?;
+        Ok(true)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&archive_part);
+        let _ = fs::remove_file(&manifest_part);
     }
-    tb.finish()?;
-    let manifest = serde_json::json!({
-        "format": "swiftcarry-tar-zst-v1",
-        "name": src.file_name().map(|n| n.to_string_lossy().to_string()),
-        "files": names,
-    });
-    fs::write(target.with_extension("manifest.json"), manifest.to_string())?;
-    Ok(true)
+    result
 }
 
 #[cfg(test)]
