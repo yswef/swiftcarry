@@ -32,10 +32,12 @@ function GoDir($rel) {
 while (($l = [Console]::In.ReadLine()) -ne $null) {
   $f = $l.Split("`t")
   try {
-    $d = GoDir $f[1]
-    $name = [IO.Path]::GetFileName($f[0]); $len = (Get-Item -LiteralPath $f[0]).Length
+    $src = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($f[0]))
+    $rel = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($f[1]))
+    $d = GoDir $rel
+    $name = [IO.Path]::GetFileName($src); $len = (Get-Item -LiteralPath $src).Length
     if (FindItem $d $name) { 'SKIP'; continue }
-    $d.CopyHere($f[0], 20)
+    $d.CopyHere($src, 20)
     $max = 5 * (30 + [int]($len / 2MB)); $n = 0
     while ($n -lt $max) {
       $it = FindItem $d $name
@@ -78,7 +80,12 @@ impl Mtp {
     }
 
     pub fn put(&mut self, src: &Path, dir: &str) -> io::Result<bool> {
-        writeln!(self.w, "{}\t{}", src.display(), dir)?;
+        let src = src.to_string_lossy();
+        let encode = |s: &str| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+        };
+        writeln!(self.w, "{}\t{}", encode(&src), encode(dir))?;
         self.w.flush()?;
         let mut l = String::new();
         if self.r.read_line(&mut l)? == 0 {
