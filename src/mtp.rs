@@ -59,13 +59,22 @@ pub struct Mtp {
     child: Child,
     w: ChildStdin,
     r: BufReader<ChildStdout>,
+    script_path: std::path::PathBuf,
 }
 
 impl Mtp {
     pub fn open(dev: &str) -> io::Result<Self> {
-        let f = std::env::temp_dir().join("swiftcarry_mtp.ps1");
-        fs::write(&f, SCRIPT)?;
-        let mut child = Command::new("powershell")
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let f = std::env::temp_dir().join(format!(
+            "swiftcarry-mtp-{}-{}.ps1",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        use std::io::Write;
+        let mut script = fs::OpenOptions::new().write(true).create_new(true).open(&f)?;
+        script.write_all(SCRIPT.as_bytes())?;
+        drop(script);
+        let mut child = match Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&f)
             .env("SC_DEV", dev)
@@ -73,10 +82,17 @@ impl Mtp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
-            .spawn()?;
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = fs::remove_file(&f);
+                return Err(error);
+            }
+        };
         let w = child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
         let r = BufReader::new(child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?);
-        Ok(Self { child, w, r })
+        Ok(Self { child, w, r, script_path: f })
     }
 
     pub fn put(&mut self, src: &Path, dir: &str) -> io::Result<bool> {
@@ -102,5 +118,7 @@ impl Mtp {
 impl Drop for Mtp {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.script_path);
     }
 }
