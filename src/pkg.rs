@@ -42,6 +42,14 @@ pub struct Plan {
     pub size: u64,
 }
 
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn root(key: &str) -> PathBuf {
     let env = |k: &str| PathBuf::from(std::env::var_os(k).unwrap_or_default());
     let home = env("USERPROFILE");
@@ -165,7 +173,11 @@ pub fn create(p: &Plan, target: &Path, sh: &Shared) -> io::Result<()> {
         data: p.data.clone(),
         bytes: p.size,
     };
-    let part = target.with_extension("scpkg.part");
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut part_name = target.as_os_str().to_os_string();
+    part_name.push(format!(".{}.{}.part", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let part = PathBuf::from(part_name);
+    let _cleanup = TempFile(part.clone());
     let mut enc = zstd::Encoder::new(File::create(&part)?, 1)?;
     enc.multithread(std::thread::available_parallelism().map_or(2, |n| n.get() as u32))?;
     let mut tb = tar::Builder::new(enc.auto_finish());
@@ -188,7 +200,18 @@ pub fn create(p: &Plan, target: &Path, sh: &Shared) -> io::Result<()> {
     }
     tb.finish()?;
     drop(tb);
-    fs::rename(&part, target)
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        let from: Vec<u16> = part.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 { return Err(io::Error::last_os_error()); }
+    }
+    #[cfg(not(windows))]
+    fs::rename(&part, target)?;
+    Ok(())
 }
 
 pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
@@ -262,7 +285,7 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
         q(&new_dir.join(&m.work_rel).display().to_string()),
         q(&new_dir.join(&m.exe_rel).display().to_string()),
     );
-    let _ = ps::run(&script);
+    ps::run(&script).map_err(|error| io::Error::other(format!("game files restored to {}, but desktop shortcut creation failed: {error}", new_dir.display())))?;
     Ok(new_dir)
 }
 

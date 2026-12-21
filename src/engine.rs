@@ -35,20 +35,39 @@ pub struct Cfg {
     pub phone: bool,
     pub pkg_data: bool,
     pub threads: usize,
+    pub include_extensions: String,
+    pub exclude_extensions: String,
+    pub min_size_bytes: u64,
+    pub max_size_bytes: u64,
+    pub dark_mode: bool,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Self { policy: Policy::Ask, filter: true, organize: true, compress: false, phone: false, pkg_data: true, threads: 3 }
+        Self {
+            policy: Policy::Ask,
+            filter: true,
+            organize: true,
+            compress: false,
+            phone: false,
+            pkg_data: true,
+            threads: 3,
+            include_extensions: String::new(),
+            exclude_extensions: String::new(),
+            min_size_bytes: 0,
+            max_size_bytes: 0,
+            dark_mode: true,
+        }
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum State {
     Queued,
     Copying,
     Done,
     Skipped,
+    Removed,
     Failed(String),
 }
 
@@ -81,18 +100,69 @@ pub struct Engine {
     pub sh: Arc<Shared>,
 }
 
-fn files(dir: &Path, filter: bool) -> Vec<(PathBuf, u64)> {
-    WalkDir::new(dir)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file() && !(filter && is_junk(e.path())))
-        .map(|e| (e.path().to_path_buf(), e.metadata().map(|m| m.len()).unwrap_or(0)))
-        .collect()
+fn matches_extension_list(extension: &str, list: &str) -> bool {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| s.trim_start_matches('.').eq_ignore_ascii_case(extension))
+}
+
+fn file_allowed(path: &Path, size: u64, c: &Cfg) -> bool {
+    if (c.min_size_bytes > 0 && size < c.min_size_bytes)
+        || (c.max_size_bytes > 0 && size > c.max_size_bytes)
+    {
+        return false;
+    }
+    if c.filter && is_junk(path) {
+        return false;
+    }
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !c.include_extensions.trim().is_empty()
+        && !matches_extension_list(extension, &c.include_extensions)
+    {
+        return false;
+    }
+    !matches_extension_list(extension, &c.exclude_extensions)
+}
+
+fn files(dir: &Path, c: &Cfg) -> io::Result<Vec<(PathBuf, u64)>> {
+    let mut result = Vec::new();
+    for entry in WalkDir::new(dir) {
+        let entry = entry.map_err(io::Error::other)?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let size = entry.metadata()?.len();
+        let path = entry.into_path();
+        if file_allowed(&path, size, c) {
+            result.push((path, size));
+        }
+    }
+    Ok(result)
 }
 
 impl Engine {
+    pub fn is_running(&self) -> bool {
+        self.sh.running.load(Relaxed) > 0
+    }
+
     fn push(&self, src: PathBuf, rel: PathBuf, size: u64, archive: bool, pkg: Option<pkg::Plan>) {
         let mut items = self.sh.items.lock().unwrap();
+        let candidate = rel.to_string_lossy();
+        if items.iter().any(|item| {
+            item.state != State::Removed
+                && item.rel.to_string_lossy().eq_ignore_ascii_case(candidate.as_ref())
+        }) {
+            items.push(Item {
+                src,
+                rel,
+                size: 0,
+                archive,
+                pkg,
+                state: State::Failed("another queue entry maps to the same destination path".into()),
+            });
+            return;
+        }
         self.sh.queue.lock().unwrap().push_back(items.len());
         self.sh.total.fetch_add(size, Relaxed);
         items.push(Item { src, rel, size, archive, pkg, state: State::Queued });
@@ -100,7 +170,14 @@ impl Engine {
 
     fn fail(&self, p: &Path, msg: String) {
         let rel = p.file_name().map(PathBuf::from).unwrap_or_default();
-        self.sh.items.lock().unwrap().push(Item { src: p.to_path_buf(), rel, size: 0, archive: false, pkg: None, state: State::Failed(msg) });
+        self.sh.items.lock().unwrap().push(Item {
+            src: p.to_path_buf(),
+            rel,
+            size: 0,
+            archive: false,
+            pkg: None,
+            state: State::Failed(msg),
+        });
     }
 
     pub fn add(&self, paths: &[PathBuf], c: &Cfg) {
@@ -118,14 +195,29 @@ impl Engine {
                 continue;
             }
             if p.is_file() {
-                let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let size = match fs::metadata(p) {
+                    Ok(metadata) => metadata.len(),
+                    Err(error) => {
+                        self.fail(p, format!("Could not read source metadata: {error}"));
+                        continue;
+                    }
+                };
+                if !file_allowed(p, size, c) {
+                    continue;
+                }
                 let rel = match p.parent().and_then(|d| d.file_name()) {
                     Some(parent) if c.organize => Path::new(parent).join(name),
                     _ => PathBuf::from(name),
                 };
                 self.push(p.clone(), rel, size, false, None);
             } else if p.is_dir() {
-                let list = files(p, c.filter);
+                let list = match files(p, c) {
+                    Ok(list) => list,
+                    Err(error) => {
+                        self.fail(p, format!("Could not scan folder: {error}"));
+                        continue;
+                    }
+                };
                 if c.compress {
                     let size = list.iter().map(|f| f.1).sum();
                     let rel = PathBuf::from(format!("{}.tar.zst", name.to_string_lossy()));
@@ -147,6 +239,17 @@ impl Engine {
                 self.sh.done.fetch_add(it.size, Relaxed);
             }
         }
+    }
+
+    pub fn remove_queued(&self, index: usize) -> bool {
+        let mut items = self.sh.items.lock().unwrap();
+        let Some(item) = items.get_mut(index) else { return false };
+        if item.state != State::Queued {
+            return false;
+        }
+        item.state = State::Removed;
+        self.sh.done.fetch_add(item.size, Relaxed);
+        true
     }
 
     pub fn cancel_queued(&self) {
@@ -216,17 +319,58 @@ fn explain_io_error(error: &io::Error) -> String {
             error
         ),
         Some(112) => format!("{} (not enough free space on the destination).", error),
+        Some(19) => format!("{} (the destination is write-protected; check the drive's lock switch or Windows permissions).", error),
         Some(code) => format!("{} (Windows error 0x{:X}).", error, code as u32),
         None => error.to_string(),
     }
 }
 
 fn run(src: &Path, target: &Path, size: u64, archive: bool, plan: &Option<pkg::Plan>, c: &Cfg, sh: &Shared) -> io::Result<bool> {
-    match plan {
-        Some(p) => pkg::create(p, target, sh).map(|_| true),
-        None if archive => pack(src, target, sh, c.filter),
-        None => copy(src, target, size, c.policy, sh),
+    if archive {
+        let source_root = fs::canonicalize(src)?;
+        let mut parent = target.parent().unwrap_or_else(|| Path::new("."));
+        while !parent.exists() {
+            parent = parent.parent().ok_or_else(|| io::Error::other("destination parent does not exist"))?;
+        }
+        let destination_parent = fs::canonicalize(parent)?;
+        if destination_parent.starts_with(&source_root) {
+            return Err(io::Error::other("destination is inside the source folder; choose a separate target"));
+        }
     }
+    if archive || plan.is_some() {
+        let manifest = archive.then(|| target.with_extension("manifest.json"));
+        let conflict = target.exists() || manifest.as_ref().is_some_and(|p| p.exists());
+        let policy = if conflict && c.policy == Policy::Ask {
+            ask(sh, target.display().to_string())
+        } else {
+            c.policy
+        };
+        if conflict {
+            match policy {
+                Policy::Skip => {
+                    sh.done.fetch_add(size, Relaxed);
+                    return Ok(false);
+                }
+                Policy::Resume if target.exists() && (plan.is_some() || manifest.as_ref().is_some_and(|p| p.exists())) => {
+                    sh.done.fetch_add(size, Relaxed);
+                    return Ok(false);
+                }
+                Policy::Rename => {
+                    let renamed = unique(target);
+                    return match plan {
+                        Some(p) => pkg::create(p, &renamed, sh).map(|_| true),
+                        None => pack(src, &renamed, sh, c),
+                    };
+                }
+                _ => {}
+            }
+        }
+        return match plan {
+            Some(p) => pkg::create(p, target, sh).map(|_| true),
+            None => pack(src, target, sh, c),
+        };
+    }
+    copy(src, target, size, c.policy, sh)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,7 +530,7 @@ fn matching_prefix(src: &Path, part: &Path, mut remaining: u64) -> io::Result<bo
     Ok(true)
 }
 
-fn pack(src: &Path, target: &Path, sh: &Shared, filter: bool) -> io::Result<bool> {
+fn pack(src: &Path, target: &Path, sh: &Shared, c: &Cfg) -> io::Result<bool> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     if let Some(p) = target.parent() {
         fs::create_dir_all(p)?;
@@ -406,7 +550,7 @@ fn pack(src: &Path, target: &Path, sh: &Shared, filter: bool) -> io::Result<bool
         let enc = zstd::Encoder::new(File::create(&archive_part)?, 1)?.auto_finish();
         let mut tb = tar::Builder::new(enc);
         let mut names = Vec::new();
-        for (f, size) in files(src, filter) {
+        for (f, size) in files(src, c)? {
             let rel = f.strip_prefix(src).unwrap();
             tb.append_path_with_name(&f, rel)?;
             sh.done.fetch_add(size, Relaxed);
@@ -433,6 +577,44 @@ fn pack(src: &Path, target: &Path, sh: &Shared, filter: bool) -> io::Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_destination_entries_are_rejected_case_insensitively() {
+        let engine = Engine::default();
+        engine.push(PathBuf::from("one"), PathBuf::from("Folder/File.txt"), 10, false, None);
+        engine.push(PathBuf::from("two"), PathBuf::from("folder/file.TXT"), 20, false, None);
+        let items = engine.sh.items.lock().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[1].state, State::Failed(_)));
+        assert_eq!(engine.sh.total.load(Relaxed), 10);
+    }
+
+    #[test]
+    fn removing_queued_items_does_not_leave_them_copyable() {
+        let engine = Engine::default();
+        engine.push(PathBuf::from("source"), PathBuf::from("file.txt"), 8, false, None);
+        assert!(engine.remove_queued(0));
+        assert!(!engine.remove_queued(0));
+        assert_eq!(engine.sh.items.lock().unwrap()[0].state, State::Removed);
+        assert_eq!(engine.sh.done.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn extension_and_size_filters_are_case_insensitive_and_bounded() {
+        let cfg = Cfg {
+            include_extensions: "mkv, .mp4".into(),
+            exclude_extensions: "tmp".into(),
+            min_size_bytes: 10,
+            max_size_bytes: 100,
+            ..Cfg::default()
+        };
+        assert!(file_allowed(Path::new("EPISODE.MKV"), 10, &cfg));
+        assert!(!file_allowed(Path::new("episode.avi"), 20, &cfg));
+        assert!(!file_allowed(Path::new("episode.mkv"), 9, &cfg));
+        assert!(!file_allowed(Path::new("episode.mkv"), 101, &cfg));
+        assert!(!file_allowed(Path::new("episode.tmp"), 20, &cfg));
+    }
+
     #[test]
     fn prefix_comparison_detects_stale_parts() {
         let dir = std::env::temp_dir().join(format!("swiftcarry-prefix-test-{}", std::process::id()));
@@ -444,6 +626,61 @@ mod tests {
         assert!(matching_prefix(&src, &part, 3).unwrap());
         assert!(!matching_prefix(&src, &part, 6).unwrap());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compressed_transfer_writes_archive_and_manifest() {
+        let dir = std::env::temp_dir().join(format!("swiftcarry-pack-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let source = dir.join("source");
+        fs::create_dir_all(source.join("season" )).unwrap();
+        fs::write(source.join("season/episode01.mkv"), b"sample-video-bytes").unwrap();
+        let archive = dir.join("source.tar.zst");
+        let shared = Shared::default();
+        assert!(pack(&source, &archive, &shared, &Cfg::default()).unwrap());
+        assert!(archive.is_file());
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("source.tar.manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["format"], "swiftcarry-tar-zst-v1");
+        assert_eq!(manifest["files"][0], "season/episode01.mkv");
+        assert_eq!(shared.done.load(Relaxed), b"sample-video-bytes".len() as u64);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compressed_output_cannot_be_written_inside_source_tree() {
+        let dir = std::env::temp_dir().join(format!("swiftcarry-recursive-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let source = dir.join("source");
+        let destination = source.join("backup");
+        fs::create_dir_all(&destination).unwrap();
+        let error = run(&source, &destination.join("source.tar.zst"), 0, true, &None, &Cfg::default(), &Shared::default()).unwrap_err();
+        assert!(error.to_string().contains("inside the source folder"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_skip_policy_preserves_existing_archive_pair() {
+        let dir = std::env::temp_dir().join(format!("swiftcarry-skip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let source = dir.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("episode.mkv"), b"new").unwrap();
+        let target = dir.join("source.tar.zst");
+        let manifest = target.with_extension("manifest.json");
+        fs::write(&target, b"existing archive").unwrap();
+        fs::write(&manifest, b"existing manifest").unwrap();
+        let shared = Shared::default();
+        let cfg = Cfg { policy: Policy::Skip, ..Cfg::default() };
+        assert!(!run(&source, &target, 3, true, &None, &cfg, &shared).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"existing archive");
+        assert_eq!(fs::read(&manifest).unwrap(), b"existing manifest");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_protected_error_has_specific_guidance() {
+        let message = explain_io_error(&io::Error::from_raw_os_error(19));
+        assert!(message.contains("write-protected"));
     }
 
     #[test]

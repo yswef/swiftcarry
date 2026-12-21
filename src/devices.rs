@@ -1,4 +1,5 @@
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use std::{io, path::Path};
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
 
 /// List mounted local, removable, and mapped-network drives as potential targets.
 /// Fixed disks are included so internal partitions and card readers that Windows
@@ -22,6 +23,35 @@ pub fn target_drives() -> Vec<String> {
 
 /// Only auto-select removable disks; never default file writes to an internal
 /// system disk just because it is the first drive Windows enumerates.
+pub fn free_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(available) }
+}
+
+pub fn writable_folder(path: &Path) -> io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let mut id = 0u32;
+    loop {
+        let probe = path.join(format!(".swiftcarry-write-check-{}-{id}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(mut file) => {
+                let result = file.write_all(b"swiftcarry").and_then(|_| file.sync_all());
+                drop(file);
+                let cleanup = std::fs::remove_file(probe);
+                result?;
+                cleanup?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => id = id.saturating_add(1),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn removable_drives() -> Vec<String> {
     const DRIVE_REMOVABLE: u32 = 2;
     target_drives()
