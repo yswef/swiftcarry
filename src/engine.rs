@@ -44,11 +44,24 @@ pub struct Cfg {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Self { policy: Policy::Ask, filter: true, organize: true, compress: false, phone: false, pkg_data: true, threads: 3, include_extensions: String::new(), exclude_extensions: String::new(), min_size_bytes: 0, max_size_bytes: 0, dark_mode: true }
+        Self {
+            policy: Policy::Ask,
+            filter: true,
+            organize: true,
+            compress: false,
+            phone: false,
+            pkg_data: true,
+            threads: 3,
+            include_extensions: String::new(),
+            exclude_extensions: String::new(),
+            min_size_bytes: 0,
+            max_size_bytes: 0,
+            dark_mode: true,
+        }
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum State {
     Queued,
     Copying,
@@ -88,42 +101,44 @@ pub struct Engine {
 }
 
 fn matches_extension_list(extension: &str, list: &str) -> bool {
-    list.split(',').map(str::trim).filter(|s| !s.is_empty()).any(|s| s.trim_start_matches('.').eq_ignore_ascii_case(extension))
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| s.trim_start_matches('.').eq_ignore_ascii_case(extension))
 }
 
 fn file_allowed(path: &Path, size: u64, c: &Cfg) -> bool {
-    if c.min_size_bytes > 0 && size < c.min_size_bytes || c.max_size_bytes > 0 && size > c.max_size_bytes {
+    if (c.min_size_bytes > 0 && size < c.min_size_bytes)
+        || (c.max_size_bytes > 0 && size > c.max_size_bytes)
+    {
         return false;
     }
     if c.filter && is_junk(path) {
         return false;
     }
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if !c.include_extensions.trim().is_empty() && !matches_extension_list(extension, &c.include_extensions) {
+    if !c.include_extensions.trim().is_empty()
+        && !matches_extension_list(extension, &c.include_extensions)
+    {
         return false;
     }
     !matches_extension_list(extension, &c.exclude_extensions)
 }
 
 fn files(dir: &Path, c: &Cfg) -> io::Result<Vec<(PathBuf, u64)>> {
-    WalkDir::new(dir)
-        .into_iter()
-        .map(|entry| entry.map_err(io::Error::other))
-        .filter_map(|entry| match entry {
-            Ok(entry) if entry.file_type().is_file() => Some(Ok(entry)),
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .filter_map(|entry| match entry {
-            Ok(entry) => Some(entry.metadata().map(|metadata| (entry.path().to_path_buf(), metadata.len()))),
-            Err(error) => Some(Err(error)),
-        })
-        .filter_map(|entry| match entry {
-            Ok((path, size)) if file_allowed(&path, size, c) => Some(Ok((path, size))),
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect()
+    let mut result = Vec::new();
+    for entry in WalkDir::new(dir) {
+        let entry = entry.map_err(io::Error::other)?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let size = entry.metadata()?.len();
+        let path = entry.into_path();
+        if file_allowed(&path, size, c) {
+            result.push((path, size));
+        }
+    }
+    Ok(result)
 }
 
 impl Engine {
@@ -155,7 +170,14 @@ impl Engine {
 
     fn fail(&self, p: &Path, msg: String) {
         let rel = p.file_name().map(PathBuf::from).unwrap_or_default();
-        self.sh.items.lock().unwrap().push(Item { src: p.to_path_buf(), rel, size: 0, archive: false, pkg: None, state: State::Failed(msg) });
+        self.sh.items.lock().unwrap().push(Item {
+            src: p.to_path_buf(),
+            rel,
+            size: 0,
+            archive: false,
+            pkg: None,
+            state: State::Failed(msg),
+        });
     }
 
     pub fn add(&self, paths: &[PathBuf], c: &Cfg) {
@@ -555,6 +577,7 @@ fn pack(src: &Path, target: &Path, sh: &Shared, c: &Cfg) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn duplicate_destination_entries_are_rejected_case_insensitively() {
         let engine = Engine::default();
