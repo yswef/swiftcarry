@@ -284,8 +284,8 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
                 return Err(io::Error::other("package contains duplicate paths"));
             }
             let mut components = path.components();
-            let root = components.next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
-            match root.as_str() {
+            let top_level = components.next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
+            match top_level.as_str() {
                 "manifest.json" if components.next().is_none() => {}
                 "app" => {
                     let rest: PathBuf = components.map(|c| c.as_os_str()).collect();
