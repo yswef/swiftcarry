@@ -67,6 +67,7 @@ pub enum State {
     Copying,
     Done,
     Skipped,
+    Canceled,
     Removed,
     Failed(String),
 }
@@ -88,6 +89,7 @@ pub struct Shared {
     pub total: AtomicU64,
     running: AtomicUsize,
     pub paused: AtomicBool,
+    pub cancelled: AtomicBool,
     gate: Mutex<()>,
     pub pending: Mutex<Option<String>>,
     pub reply: Mutex<Option<(Policy, bool)>>,
@@ -255,10 +257,45 @@ impl Engine {
     pub fn cancel_queued(&self) {
         for it in self.sh.items.lock().unwrap().iter_mut() {
             if it.state == State::Queued {
-                it.state = State::Skipped;
+                it.state = State::Canceled;
                 self.sh.done.fetch_add(it.size, Relaxed);
             }
         }
+    }
+
+    pub fn cancel_all(&self) {
+        self.sh.cancelled.store(true, Relaxed);
+        self.cancel_queued();
+        self.sh.cv.notify_all();
+    }
+
+    pub fn retry_incomplete(&self) -> usize {
+        if self.is_running() {
+            return 0;
+        }
+        let mut items = self.sh.items.lock().unwrap();
+        if items.iter().any(|item| item.state == State::Copying) {
+            return 0;
+        }
+        let mut queue = self.sh.queue.lock().unwrap();
+        queue.clear();
+        let mut completed = 0u64;
+        let mut remaining = 0u64;
+        for (index, item) in items.iter_mut().enumerate() {
+            match item.state.clone() {
+                State::Done | State::Skipped | State::Removed => completed = completed.saturating_add(item.size),
+                State::Queued | State::Failed(_) | State::Canceled => {
+                    item.state = State::Queued;
+                    remaining = remaining.saturating_add(item.size);
+                    queue.push_back(index);
+                }
+                State::Copying => {},
+            }
+        }
+        self.sh.done.store(completed, Relaxed);
+        self.sh.total.store(completed.saturating_add(remaining), Relaxed);
+        self.sh.cancelled.store(false, Relaxed);
+        queue.len()
     }
 
     pub fn pump(&self, dest: &Path, c: &Cfg) {
@@ -299,6 +336,7 @@ fn worker(sh: Arc<Shared>, dest: PathBuf, c: Cfg) {
         sh.items.lock().unwrap()[i].state = match r {
             Ok(true) => State::Done,
             Ok(false) => State::Skipped,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => State::Canceled,
             Err(e) => State::Failed(explain_io_error(&e)),
         };
     }
@@ -341,7 +379,7 @@ fn run(src: &Path, target: &Path, size: u64, archive: bool, plan: &Option<pkg::P
         let manifest = archive.then(|| target.with_extension("manifest.json"));
         let conflict = target.exists() || manifest.as_ref().is_some_and(|p| p.exists());
         let policy = if conflict && c.policy == Policy::Ask {
-            ask(sh, target.display().to_string())
+            ask(sh, target.display().to_string())?
         } else {
             c.policy
         };
@@ -411,22 +449,30 @@ fn unique(p: &Path) -> PathBuf {
         .unwrap()
 }
 
-fn ask(sh: &Shared, name: String) -> Policy {
+fn ask(sh: &Shared, name: String) -> io::Result<Policy> {
     let _gate = sh.gate.lock().unwrap();
+    if sh.cancelled.load(Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+    }
     if let Some(p) = *sh.all.lock().unwrap() {
-        return p;
+        return Ok(p);
     }
     *sh.pending.lock().unwrap() = Some(name);
-    let mut r = sh.reply.lock().unwrap();
-    while r.is_none() {
-        r = sh.cv.wait(r).unwrap();
+    let mut reply = sh.reply.lock().unwrap();
+    while reply.is_none() {
+        if sh.cancelled.load(Relaxed) {
+            *sh.pending.lock().unwrap() = None;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+        }
+        let waited = sh.cv.wait_timeout(reply, std::time::Duration::from_millis(200)).unwrap();
+        reply = waited.0;
     }
-    let (p, all) = r.take().unwrap();
+    let (policy, all) = reply.take().unwrap();
     *sh.pending.lock().unwrap() = None;
     if all {
-        *sh.all.lock().unwrap() = Some(p);
+        *sh.all.lock().unwrap() = Some(policy);
     }
-    p
+    Ok(policy)
 }
 
 fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io::Result<bool> {
@@ -438,7 +484,7 @@ fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io
         return Err(io::Error::other("source and destination are the same file"));
     }
     let mut target = target.to_path_buf();
-    let policy = if policy == Policy::Ask && target.exists() { ask(sh, target.display().to_string()) } else { policy };
+    let policy = if policy == Policy::Ask && target.exists() { ask(sh, target.display().to_string())? } else { policy };
     if target.exists() {
         match policy {
             Policy::Skip => {
@@ -471,8 +517,14 @@ fn copy(src: &Path, target: &Path, size: u64, policy: Policy, sh: &Shared) -> io
     sh.done.fetch_add(off, Relaxed);
     let (mut buf, mut since) = (vec![0u8; BUF], 0u64);
     loop {
+        if sh.cancelled.load(Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+        }
         while sh.paused.load(Relaxed) {
             thread::sleep(std::time::Duration::from_millis(200));
+            if sh.cancelled.load(Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+            }
         }
         let n = r.read(&mut buf)?;
         if n == 0 {
@@ -551,6 +603,9 @@ fn pack(src: &Path, target: &Path, sh: &Shared, c: &Cfg) -> io::Result<bool> {
         let mut tb = tar::Builder::new(enc);
         let mut names = Vec::new();
         for (f, size) in files(src, c)? {
+            if sh.cancelled.load(Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+            }
             let rel = f.strip_prefix(src).unwrap();
             tb.append_path_with_name(&f, rel)?;
             sh.done.fetch_add(size, Relaxed);
@@ -587,6 +642,33 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(matches!(&items[1].state, State::Failed(_)));
         assert_eq!(engine.sh.total.load(Relaxed), 10);
+    }
+
+    #[test]
+    fn cancel_all_marks_queued_items_and_signals_active_workers() {
+        let engine = Engine::default();
+        engine.push(PathBuf::from("source"), PathBuf::from("file.txt"), 8, false, None);
+        engine.cancel_all();
+        assert!(engine.sh.cancelled.load(Relaxed));
+        assert_eq!(engine.sh.items.lock().unwrap()[0].state, State::Canceled);
+        assert_eq!(engine.sh.done.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn retry_incomplete_requeues_only_failed_work_and_recalculates_progress() {
+        let engine = Engine::default();
+        engine.push(PathBuf::from("failed"), PathBuf::from("failed.bin"), 10, false, None);
+        engine.push(PathBuf::from("done"), PathBuf::from("done.bin"), 20, false, None);
+        {
+            let mut items = engine.sh.items.lock().unwrap();
+            items[0].state = State::Failed("temporary error".into());
+            items[1].state = State::Done;
+        }
+        engine.sh.done.store(4, Relaxed);
+        assert_eq!(engine.retry_incomplete(), 1);
+        assert_eq!(engine.sh.items.lock().unwrap()[0].state, State::Queued);
+        assert_eq!(engine.sh.done.load(Relaxed), 20);
+        assert_eq!(engine.sh.total.load(Relaxed), 30);
     }
 
     #[test]

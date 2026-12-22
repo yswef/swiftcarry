@@ -187,12 +187,18 @@ pub fn create(p: &Plan, target: &Path, sh: &Shared) -> io::Result<()> {
     h.set_mode(0o644);
     tb.append_data(&mut h, "manifest.json", &js[..])?;
     for f in &list {
+        if sh.cancelled.load(Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+        }
         tb.append_path_with_name(f, Path::new("app").join(f.strip_prefix(&p.dir).unwrap_or(f)))?;
         sh.done.fetch_add(fs::metadata(f).map_or(0, |m| m.len()), Relaxed);
     }
     for (i, d) in p.data.iter().enumerate() {
         let base = root(&d.root).join(&d.rel);
         for e in WalkDir::new(&base).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()) {
+            if sh.cancelled.load(Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+            }
             let name = Path::new("data").join(i.to_string()).join(e.path().strip_prefix(&base).unwrap_or(e.path()));
             tb.append_path_with_name(e.path(), name)?;
             sh.done.fetch_add(e.metadata().map_or(0, |m| m.len()), Relaxed);
@@ -227,8 +233,51 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
         || !safe(Path::new(&m.exe_rel)) || m.exe_rel.is_empty()
         || (!m.work_rel.is_empty() && !safe(Path::new(&m.work_rel)))
         || m.data.iter().any(|d| !ROOTS.contains(&d.root.as_str()) || !safe(Path::new(&d.rel)) || d.rel.is_empty())
+        || m.patch_files.iter().any(|f| f.is_empty() || !safe(Path::new(f)))
     {
         return Err(io::Error::other("unsupported package"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut executable_found = false;
+    {
+        let mut archive = open()?;
+        for entry in archive.entries()? {
+            let entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                return Err(io::Error::other("package contains a non-file entry"));
+            }
+            let path = entry.path()?.into_owned();
+            if !safe(&path) {
+                return Err(io::Error::other("unsafe package path"));
+            }
+            let key = path.to_string_lossy().to_lowercase();
+            if !seen.insert(key) {
+                return Err(io::Error::other("package contains duplicate paths"));
+            }
+            let mut components = path.components();
+            let root = components.next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
+            match root.as_str() {
+                "manifest.json" if components.next().is_none() => {}
+                "app" => {
+                    let rest: PathBuf = components.map(|c| c.as_os_str()).collect();
+                    if rest.as_os_str().is_empty() || !safe(&rest) {
+                        return Err(io::Error::other("invalid app file path"));
+                    }
+                    if rest == Path::new(&m.exe_rel) { executable_found = true; }
+                }
+                "data" => {
+                    let index: usize = components.next().and_then(|c| c.as_os_str().to_string_lossy().parse().ok()).ok_or_else(|| io::Error::other("invalid data index"))?;
+                    let rest: PathBuf = components.map(|c| c.as_os_str()).collect();
+                    if m.data.get(index).is_none() || rest.as_os_str().is_empty() || !safe(&rest) {
+                        return Err(io::Error::other("invalid save-data path"));
+                    }
+                }
+                _ => return Err(io::Error::other("package contains an undeclared path")),
+            }
+        }
+    }
+    if !executable_found {
+        return Err(io::Error::other("package does not contain its declared executable"));
     }
     let new_dir = parent.join(&m.name);
     fs::create_dir_all(&new_dir)?;

@@ -15,8 +15,9 @@ Ultra-light portable Windows file copier for LAN and internet cafes. Single `.ex
 | Initialize with | Nothing: no README, no .gitignore, no license (the deploy script pushes the first commit) |
 
 ## Features
-- Queue with dynamic adds, skip-folder, pause, resume and cancel.
-- Safe resume through `.part` files; conflict dialog with apply-to-all.
+- Queue with dynamic adds, explicit start, path search, per-item removal, skip-folder, pause, resume, cancel and retry for failed/canceled items.
+- Extension and minimum/maximum size filters, plus case-insensitive duplicate destination detection.
+- Safe resume through `.part` files; conflict dialog with apply-to-all and archive/package conflict policies.
 - USB flash targets with parallel copies; phone targets (`mtp:Device`) as a single queue.
 - Compressed mode: `folder.tar.zst` plus a manifest for the phone app.
 - Series-aware organizing and junk filtering (`.ico .jpg .png desktop.ini thumbs.db`).
@@ -38,5 +39,5 @@ If Windows reports `0x80071AC3` (the volume is dirty), SwiftCarry will preserve 
 
 ## Limits
 - Phone transfer and game shortcuts use the Windows shell through PowerShell; if the cafe blocks PowerShell they are unavailable.
-- Phone progress is per file. Existing files on the phone are skipped.
+- Phone progress is per file. Existing files on the phone are skipped. Cancel may take effect after the current phone-side shell copy returns.
 - Steam and URL shortcuts, registry entries and DRM are not handled by game packages.
