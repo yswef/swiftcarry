@@ -1,7 +1,7 @@
 use crate::{engine::Shared, ps};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::atomic::Ordering::Relaxed,
@@ -48,6 +48,29 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_new_files(source: &Path, target: &Path) -> io::Result<()> {
+    for entry in WalkDir::new(source) {
+        let entry = entry.map_err(io::Error::other)?;
+        if !entry.file_type().is_file() { continue; }
+        let relative = entry.path().strip_prefix(source).map_err(io::Error::other)?;
+        let destination = target.join(relative);
+        if let Some(parent) = destination.parent() { fs::create_dir_all(parent)?; }
+        let mut input = File::open(entry.path())?;
+        let mut output = OpenOptions::new().write(true).create_new(true).open(&destination)?;
+        io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+    }
+    Ok(())
 }
 
 fn root(key: &str) -> PathBuf {
@@ -187,19 +210,31 @@ pub fn create(p: &Plan, target: &Path, sh: &Shared) -> io::Result<()> {
     h.set_mode(0o644);
     tb.append_data(&mut h, "manifest.json", &js[..])?;
     for f in &list {
+        if sh.cancelled.load(Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+        }
         tb.append_path_with_name(f, Path::new("app").join(f.strip_prefix(&p.dir).unwrap_or(f)))?;
         sh.done.fetch_add(fs::metadata(f).map_or(0, |m| m.len()), Relaxed);
     }
     for (i, d) in p.data.iter().enumerate() {
         let base = root(&d.root).join(&d.rel);
         for e in WalkDir::new(&base).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()) {
+            if sh.cancelled.load(Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+            }
             let name = Path::new("data").join(i.to_string()).join(e.path().strip_prefix(&base).unwrap_or(e.path()));
             tb.append_path_with_name(e.path(), name)?;
             sh.done.fetch_add(e.metadata().map_or(0, |m| m.len()), Relaxed);
         }
     }
+    if sh.cancelled.load(Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+    }
     tb.finish()?;
     drop(tb);
+    if sh.cancelled.load(Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer canceled"));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -227,54 +262,117 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
         || !safe(Path::new(&m.exe_rel)) || m.exe_rel.is_empty()
         || (!m.work_rel.is_empty() && !safe(Path::new(&m.work_rel)))
         || m.data.iter().any(|d| !ROOTS.contains(&d.root.as_str()) || !safe(Path::new(&d.rel)) || d.rel.is_empty())
+        || m.patch_files.iter().any(|f| f.is_empty() || !safe(Path::new(f)))
     {
         return Err(io::Error::other("unsupported package"));
     }
+    let mut seen = std::collections::HashSet::new();
+    let mut executable_found = false;
+    {
+        let mut archive = open()?;
+        for entry in archive.entries()? {
+            let entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                return Err(io::Error::other("package contains a non-file entry"));
+            }
+            let path = entry.path()?.into_owned();
+            if !safe(&path) {
+                return Err(io::Error::other("unsafe package path"));
+            }
+            let key = path.to_string_lossy().to_lowercase();
+            if !seen.insert(key) {
+                return Err(io::Error::other("package contains duplicate paths"));
+            }
+            let mut components = path.components();
+            let root = components.next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
+            match root.as_str() {
+                "manifest.json" if components.next().is_none() => {}
+                "app" => {
+                    let rest: PathBuf = components.map(|c| c.as_os_str()).collect();
+                    if rest.as_os_str().is_empty() || !safe(&rest) {
+                        return Err(io::Error::other("invalid app file path"));
+                    }
+                    if rest == Path::new(&m.exe_rel) { executable_found = true; }
+                }
+                "data" => {
+                    let index: usize = components.next().and_then(|c| c.as_os_str().to_string_lossy().parse().ok()).ok_or_else(|| io::Error::other("invalid data index"))?;
+                    let rest: PathBuf = components.map(|c| c.as_os_str()).collect();
+                    if m.data.get(index).is_none() || rest.as_os_str().is_empty() || !safe(&rest) {
+                        return Err(io::Error::other("invalid save-data path"));
+                    }
+                    let data = &m.data[index];
+                    let target = root(&data.root).join(&data.rel).join(&rest);
+                    if target.exists() {
+                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("save-data file already exists: {}", target.display())));
+                    }
+                }
+                _ => return Err(io::Error::other("package contains an undeclared path")),
+            }
+        }
+    }
+    if !executable_found {
+        return Err(io::Error::other("package does not contain its declared executable"));
+    }
     let new_dir = parent.join(&m.name);
-    fs::create_dir_all(&new_dir)?;
+    if new_dir.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("restore destination already exists: {}", new_dir.display())));
+    }
+    static NEXT_RESTORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let stage = parent.join(format!(".swiftcarry-restore-{}-{}", std::process::id(), NEXT_RESTORE.fetch_add(1, Relaxed)));
+    fs::create_dir(&stage)?;
+    let _cleanup = TempDir(stage.clone());
+    let app_stage = stage.join("app");
+    fs::create_dir(&app_stage)?;
+
     let mut a = open()?;
     for e in a.entries()? {
         let mut e = e?;
-        // Do not restore links or special entries: they can redirect writes outside
-        // the selected destination, even when the archive path looks harmless.
-        if !e.header().entry_type().is_file() {
-            return Err(io::Error::other("package contains a non-file entry"));
-        }
         let path = e.path()?.into_owned();
-        if !safe(&path) { return Err(io::Error::other("unsafe package path")); }
         let mut it = path.components().map(|x| x.as_os_str().to_string_lossy().to_string());
         let dest = match it.next().unwrap_or_default().as_str() {
+            "manifest.json" => None,
             "app" => {
                 let rest: PathBuf = it.collect();
-                safe(&rest).then(|| new_dir.join(rest))
+                Some(app_stage.join(rest))
             }
             "data" => {
                 let i: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
                 let rest: PathBuf = it.collect();
-                m.data.get(i).filter(|_| safe(&rest)).map(|d| root(&d.root).join(&d.rel).join(&rest))
+                Some(stage.join("data").join(i.to_string()).join(rest))
             }
-            _ => None,
+            _ => unreachable!("archive paths were validated before extraction"),
         };
         if let Some(d) = dest {
-            if let Some(pp) = d.parent() {
-                fs::create_dir_all(pp)?;
-            }
+            if let Some(pp) = d.parent() { fs::create_dir_all(pp)?; }
             e.unpack(&d)?;
         }
     }
+    let exe_stage = app_stage.join(&m.exe_rel);
+    if !exe_stage.is_file() {
+        return Err(io::Error::other("staged package is missing its executable"));
+    }
     let new = new_dir.to_string_lossy().to_string();
     let old = m.original_dir.clone();
-    for f in m.patch_files.iter().filter(|f| safe(Path::new(f))) {
-        let p = new_dir.join(f);
+    for f in &m.patch_files {
+        let p = app_stage.join(f);
         if let Ok(s) = fs::read_to_string(&p) {
             let t = s
                 .replace(&old.replace('\\', "\\\\"), &new.replace('\\', "\\\\"))
                 .replace(&old, &new)
                 .replace(&old.replace('\\', "/"), &new.replace('\\', "/"));
-            if t != s {
-                fs::write(&p, t)?;
-            }
+            if t != s { fs::write(&p, t)?; }
         }
+    }
+    // Commit the application directory in one rename so failures during archive
+    // extraction never leave a half-installed game tree behind.
+    fs::rename(&app_stage, &new_dir)?;
+    for (index, data) in m.data.iter().enumerate() {
+        let staged = stage.join("data").join(index.to_string());
+        if !staged.exists() { continue; }
+        let target = root(&data.root).join(&data.rel);
+        copy_new_files(&staged, &target).map_err(|error| {
+            io::Error::other(format!("application installed to {}, but save-data restore failed: {error}", new_dir.display()))
+        })?;
     }
     let q = |s: &str| s.replace('\'', "''");
     let script = format!(
@@ -292,6 +390,21 @@ pub fn restore(pkg: &Path, parent: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn save_restore_refuses_to_overwrite_existing_user_files() {
+        let dir = std::env::temp_dir().join(format!("swiftcarry-save-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let source = dir.join("staged");
+        let target = dir.join("user-data");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("save.dat"), b"new save").unwrap();
+        fs::write(target.join("save.dat"), b"old save").unwrap();
+        assert!(copy_new_files(&source, &target).is_err());
+        assert_eq!(fs::read(target.join("save.dat")).unwrap(), b"old save");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rejects_unsafe_package_paths_and_names() {
         assert!(safe(Path::new("saves/game")));
