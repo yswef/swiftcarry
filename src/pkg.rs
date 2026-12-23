@@ -216,11 +216,18 @@ pub fn create(p: &Plan, target: &Path, sh: &Shared) -> io::Result<()> {
         bytes: p.size,
     };
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let mut part_name = target.as_os_str().to_os_string();
-    part_name.push(format!(".{}.{}.part", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let part = PathBuf::from(part_name);
+    let (part, output) = loop {
+        let mut part_name = target.as_os_str().to_os_string();
+        part_name.push(format!(".{}.{}.part", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let candidate = PathBuf::from(part_name);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
     let _cleanup = TempFile(part.clone());
-    let mut enc = zstd::Encoder::new(File::create(&part)?, 1)?;
+    let mut enc = zstd::Encoder::new(output, 1)?;
     enc.multithread(std::thread::available_parallelism().map_or(2, |n| n.get() as u32))?;
     let mut tb = tar::Builder::new(enc.auto_finish());
     let js = serde_json::to_vec_pretty(&m)?;
