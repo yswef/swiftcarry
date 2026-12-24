@@ -24,94 +24,83 @@ This file now contains only ideas that remain unimplemented or partially impleme
 17. Prioritize small files optionally to improve perceived responsiveness.
 18. Add queue sorting and drag-to-reorder.
 19. Add duplicate-file grouping and skip/rename rules.
-20. Add a safe destination-change confirmation when pending items exist.
-21. Add bounded queue sizes and a streaming directory scan for huge trees.
-22. Add natural sorting for the visible queue.
-23. Add include/exclude glob patterns.
-24. Add an optional copy-only-newer policy.
-25. Add an optional compare-by-hash policy.
-26. Add configurable buffer size with a safe default.
-27. Display current transfer rate without smoothing away stalls.
+20. Add bounded queue sizes and a streaming directory scan for huge trees.
+21. Add include/exclude glob patterns.
+22. Add an optional copy-only-newer policy.
+23. Add an optional compare-by-hash policy.
+24. Add configurable buffer size with a safe default.
+25. Display current transfer rate without smoothing away stalls.
 
 ## User experience and accessibility
-28. Group queue entries by source folder.
-29. Add an activity log with copyable diagnostics.
-30. Add a confirmation before canceling active transfers.
-31. Add an undoable remove-from-queue action.
-32. Expand keyboard shortcuts and add tooltips for all actions.
-33. Add an accessible high-contrast theme.
-34. Add an automatic system-theme option and high contrast support.
-35. Add localization infrastructure and Arabic translation.
-36. Improve RTL layout and bidirectional path rendering.
-37. Make the window layout responsive to smaller screens.
-38. Add configurable font size.
-39. Add screen-reader labels for progress and controls.
-40. Add notifications when a transfer finishes or fails.
-41. Add a tray mode with explicit opt-in.
-42. Add a first-run guide and safe destination explanation.
-43. Add a compact mode for low-resolution displays.
-44. Add clearer status colors and non-color state labels.
-45. Add expandable error details with a copy button.
-46. Add elapsed time to the completion summary.
+26. Add an activity log with copyable diagnostics.
+27. Add an undoable remove-from-queue action.
+28. Expand keyboard shortcuts and add tooltips for all actions.
+29. Add an automatic system-theme option and high contrast support.
+30. Add localization infrastructure and Arabic translation.
+31. Improve RTL layout and bidirectional path rendering.
+32. Make the window layout responsive to smaller screens.
+33. Add screen-reader labels for progress and controls.
+34. Add notifications when a transfer finishes or fails.
+35. Add a tray mode with explicit opt-in.
 
 ## Destination and device handling
-47. Detect removable-drive insertion and removal while the app is open.
-48. Add drive labels, capacity, free space, and filesystem to target selection.
-49. Detect exFAT/FAT32 limitations such as maximum file size.
-50. Detect mapped-network availability and reconnect status.
-51. Add network target latency hints.
-52. Make MTP device selection resilient to duplicate device names.
-53. Handle MTP disconnection during enumeration and writes.
-54. Add phone target capacity estimate where the protocol permits it.
-55. Support configurable MTP existing-file policy.
-56. Verify MTP copies after the shell reports completion.
-57. Add a user-controlled MTP timeout.
-58. Prefer a stable Windows MTP API over shell automation if one becomes practical.
+36. Detect removable-drive insertion and removal while the app is open.
+37. Add drive labels, capacity, free space, and filesystem to target selection.
+38. Detect exFAT/FAT32 limitations such as maximum file size.
+39. Detect mapped-network availability and reconnect status.
+40. Add network target latency hints.
+41. Make MTP device selection resilient to duplicate device names.
+42. Handle MTP disconnection during enumeration and writes.
+43. Add phone target capacity estimate where the protocol permits it.
+44. Support configurable MTP existing-file policy.
+45. Verify MTP copies after the shell reports completion.
+46. Add a user-controlled MTP timeout.
+47. Prefer a stable Windows MTP API over shell automation if one becomes practical.
 
 ## Compression and game packages
-59. Add compression levels with a speed/size explanation.
-60. Add a manifest schema version and backward-compatibility tests.
-61. Include file sizes in the archive manifest.
-62. Include hashes in the archive manifest optionally.
-63. Verify archive contents against the manifest before restoring.
-64. Add a safe archive preview before extraction.
-65. Apply strict decompressed-size limits when restoring untrusted archives.
-66. Preserve timestamps and selected file attributes where appropriate.
-67. Add a package dry-run report with detected install and save folders.
-68. Let users choose which save folders are included.
-69. Warn if save data is large or likely cloud-synchronized.
-70. Add a preview of config files that will have paths rewritten.
-71. Make path replacement encoding-aware and preserve file encoding.
-72. Skip binary files and avoid altering unrelated occurrences in config files.
-73. Add a restore conflict dialog for existing install folders.
-74. Add a package integrity digest and format documentation.
-75. Test malicious archive entries and path traversal cases.
-76. Add cancellation and progress reporting during restore.
+48. Add compression levels with a speed/size explanation.
+49. Add a manifest schema version and backward-compatibility tests.
+50. Include file sizes in the archive manifest.
+51. Include hashes in the archive manifest optionally.
+52. Verify archive contents against the manifest before restoring.
+53. Add a safe archive preview before extraction.
+54. Apply strict decompressed-size limits when restoring untrusted archives.
+55. Preserve timestamps and selected file attributes where appropriate.
+56. Add a package dry-run report with detected install and save folders.
+57. Let users choose which save folders are included.
+58. Warn if save data is large or likely cloud-synchronized.
+59. Add a preview of config files that will have paths rewritten.
+60. Make path replacement encoding-aware and preserve file encoding.
+61. Skip binary files and avoid altering unrelated occurrences in config files.
+62. Add a restore conflict dialog for existing install folders.
+63. Add a package integrity digest and format documentation.
+64. Test malicious archive entries and path traversal cases.
+65. Add cancellation and progress reporting during restore.
 
 ## Settings, diagnostics, and maintainability
-77. Store portable settings beside the executable only when writable; otherwise use a user data folder.
-78. Add structured logs with rotating size limits.
-79. Redact usernames and sensitive paths in exported reports.
-80. Add a diagnostics export button.
-81. Add app version and build commit to diagnostics.
-82. Add a self-check for required Windows components.
-83. Add an update-check option that is off by default.
-84. Add graceful shutdown behavior for active writes.
-85. Add panic reporting to a log file in debug builds.
-86. Add unit tests for path planning, queue state, and conflict policies.
-87. Add property-based tests for path sanitization.
-88. Add fuzz tests for package manifests and archive entries.
-89. Add CI formatting and clippy checks.
-90. Add dependency auditing and automated update checks.
-91. Add Windows 10 compatibility tests for the release artifact.
-92. Test on both x64 and ARM64 Windows.
-93. Add a reproducible-build checklist and build provenance.
-94. Add release artifact signing.
-95. Add checksum verification instructions to the UI.
+66. Store portable settings beside the executable only when writable; otherwise use a user data folder.
+67. Add structured logs with rotating size limits.
+68. Redact usernames and sensitive paths in exported reports.
+69. Add a diagnostics export button.
+70. Add app version and build commit to diagnostics.
+71. Add a self-check for required Windows components.
+72. Add an update-check option that is off by default.
+73. Add graceful shutdown behavior for active writes.
+74. Add panic reporting to a log file in debug builds.
+75. Add unit tests for path planning, queue state, and conflict policies.
+76. Add property-based tests for path sanitization.
+77. Add fuzz tests for package manifests and archive entries.
+78. Add CI formatting and clippy checks.
+79. Add dependency auditing and automated update checks.
+80. Add Windows 10 compatibility tests for the release artifact.
+81. Test on both x64 and ARM64 Windows.
+82. Add a reproducible-build checklist and build provenance.
+83. Add release artifact signing.
+84. Add checksum verification instructions to the UI.
 
 ## Product capabilities
-96. Add a compare-source-and-destination preview before transfer.
-97. Add folder synchronization with explicit one-way semantics.
-98. Add an optional verified backup mode that never deletes source files.
-99. Add file-type profiles for media, games, and documents.
-100. Add an opt-in encrypted archive format with a documented recovery model.
+85. Add a compare-source-and-destination preview before transfer.
+86. Add folder synchronization with explicit one-way semantics.
+87. Add an optional verified backup mode that never deletes source files.
+88. Add file-type profiles for media, games, and documents.
+89. Add an opt-in encrypted archive format with a documented recovery model.

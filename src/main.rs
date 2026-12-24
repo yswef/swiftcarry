@@ -19,10 +19,34 @@ use std::{
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([780.0, 600.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_inner_size([780.0, 600.0]).with_min_inner_size([560.0, 420.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("SwiftCarry", opts, Box::new(|_| Ok(Box::new(App::new()))))
+}
+
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let (a, b) = (left.to_lowercase().into_bytes(), right.to_lowercase().into_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (start_i, start_j) = (i, j);
+            while i < a.len() && a[i].is_ascii_digit() { i += 1; }
+            while j < b.len() && b[j].is_ascii_digit() { j += 1; }
+            let significant_i = start_i + a[start_i..i].iter().take_while(|&&c| c == b'0').count();
+            let significant_j = start_j + b[start_j..j].iter().take_while(|&&c| c == b'0').count();
+            let len_i = i - significant_i;
+            let len_j = j - significant_j;
+            let order = len_i.cmp(&len_j).then_with(|| a[significant_i..i].cmp(&b[significant_j..j]));
+            if order != std::cmp::Ordering::Equal { return order; }
+            continue;
+        }
+        let order = a[i].cmp(&b[j]);
+        if order != std::cmp::Ordering::Equal { return order; }
+        i += 1;
+        j += 1;
+    }
+    (a.len() - i).cmp(&(b.len() - j))
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -55,6 +79,10 @@ struct App {
     started: bool,
     available_space: Option<u64>,
     checked_target: String,
+    confirm_cancel: bool,
+    transfer_started: Option<Instant>,
+    pending_destination: Option<String>,
+    queue_sort: usize,
 }
 
 impl App {
@@ -79,6 +107,10 @@ impl App {
             started: false,
             available_space: None,
             checked_target: String::new(),
+            confirm_cancel: false,
+            transfer_started: None,
+            pending_destination: None,
+            queue_sort: 0,
         };
         app.refresh_mtp();
         app.add(std::env::args_os().skip(1).map(PathBuf::from).collect());
@@ -120,11 +152,13 @@ impl eframe::App for App {
             self.drives = devices::target_drives();
             self.refresh_mtp();
         }
+        let focus_queue_search = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.queue_search.clear();
+        }
         let cancel_queued = ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C));
         if cancel_queued {
-            self.eng.cancel_all();
-            self.started = false;
-            self.eng.sh.paused.store(false, Relaxed);
+            self.confirm_cancel = true;
         }
         if !self.checked_target.is_empty() && self.checked_target != self.dest {
             self.checked_target.clear();
@@ -136,7 +170,23 @@ impl eframe::App for App {
         }
 
         let sh = self.eng.sh.clone();
-        ctx.set_visuals(if self.cfg.cfg.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_pixels_per_point(self.cfg.cfg.font_scale.clamp(0.8, 1.5));
+        let mut visuals = if self.cfg.cfg.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() };
+        if self.cfg.cfg.high_contrast {
+            visuals.widgets.noninteractive.fg_stroke.width = 2.0;
+            visuals.widgets.inactive.fg_stroke.width = 2.0;
+            visuals.widgets.hovered.fg_stroke.width = 2.5;
+            visuals.widgets.active.fg_stroke.width = 2.5;
+            visuals.selection.bg_fill = egui::Color32::from_rgb(255, 215, 0);
+            visuals.selection.stroke = egui::Stroke::new(2.0, egui::Color32::BLACK);
+        }
+        ctx.set_visuals(visuals);
+        let mut style = (*ctx.style()).clone();
+        if self.cfg.cfg.compact_mode {
+            style.spacing.item_spacing = egui::vec2(5.0, 3.0);
+            style.spacing.button_padding = egui::vec2(5.0, 2.0);
+        }
+        ctx.set_style(style);
         let (done, total) = (sh.done.load(Relaxed), sh.total.load(Relaxed));
         let dt = self.tick.0.elapsed().as_secs_f64();
         if dt > 0.5 {
@@ -145,9 +195,10 @@ impl eframe::App for App {
             self.tick = (Instant::now(), done);
         }
 
+        let destination_before_ui = self.dest.clone();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("SwiftCarry");
-            let destination_locked = self.eng.is_running() || sh.items.lock().unwrap().iter().any(|item| item.state == State::Copying);
+            let destination_locked = self.eng.is_running() || self.pending_destination.is_some() || sh.items.lock().unwrap().iter().any(|item| item.state == State::Copying);
             ui.horizontal(|ui| {
                 ui.label("Target drive / folder");
                 if destination_locked {
@@ -203,6 +254,12 @@ impl eframe::App for App {
             if !self.target_check.is_empty() {
                 ui.label(&self.target_check);
             }
+            egui::CollapsingHeader::new("First run · safe transfer basics").default_open(false).show(ui, |ui| {
+                ui.label("1. Choose and check the destination before starting.");
+                ui.label("2. Review the queue and available-space warning; the source is never deleted.");
+                ui.label("3. Existing files follow the selected conflict policy. Canceled or failed items can be retried.");
+                ui.label("Tip: try a small test file first when using a new drive or phone.");
+            });
             egui::CollapsingHeader::new("USB / disk error help").show(ui, |ui| {
                 ui.label("A dirty-volume error (0x80071AC3) is reported by Windows; SwiftCarry cannot safely repair a failing drive automatically.");
                 ui.label("Stop other file operations, safely eject and reconnect the drive, then back up any readable files.");
@@ -238,12 +295,14 @@ impl eframe::App for App {
                 if !self.started && ui.add_enabled(!self.eng.is_running(), egui::Button::new("Start transfers")).clicked() {
                     sh.cancelled.store(false, Relaxed);
                     self.started = true;
+                    self.transfer_started = Some(Instant::now());
                 }
                 let retryable = sh.items.lock().unwrap().iter().any(|item| matches!(&item.state, State::Failed(_) | State::Canceled));
                 if !self.started && retryable && ui.add_enabled(!self.eng.is_running(), egui::Button::new("Retry incomplete")).clicked() {
                     if self.eng.retry_incomplete() > 0 {
                         sh.paused.store(false, Relaxed);
                         self.started = true;
+                        self.transfer_started = Some(Instant::now());
                     }
                 }
                 if self.started {
@@ -252,10 +311,8 @@ impl eframe::App for App {
                         sh.paused.store(!paused, Relaxed);
                     }
                 }
-                if ui.button("Cancel transfers").clicked() {
-                    self.eng.cancel_all();
-                    sh.paused.store(false, Relaxed);
-                    self.started = false;
+                if ui.button("Cancel transfers").on_hover_text("Ask before stopping active and queued work").clicked() {
+                    self.confirm_cancel = true;
                 }
                 ui.label("Drop files · Ctrl+V paste · Ctrl+O add · F5 refresh · Ctrl+Shift+C cancel");
             });
@@ -282,6 +339,10 @@ impl eframe::App for App {
             ui.label(format!("{:.1} MB/s | ETA {}:{:02} | {}/{} done | {} skipped | {} canceled | {} removed | {} queued | {} active | {} failed", self.speed, eta / 60, eta % 60, n_done, n_all, n_skipped, n_canceled, n_removed, n_queued, n_active, n_failed));
             if n_all > 0 && n_queued == 0 && n_active == 0 {
                 ui.label(format!("Queue settled: {} completed, {} skipped, {} canceled, {} removed, {} failed.", n_done, n_skipped, n_canceled, n_removed, n_failed));
+                if let Some(started) = self.transfer_started {
+                    let seconds = started.elapsed().as_secs();
+                    ui.label(format!("Elapsed this run: {:02}:{:02}:{:02}", seconds / 3600, (seconds / 60) % 60, seconds % 60));
+                }
             }
             if n_done + n_skipped + n_canceled + n_removed > 0 && ui.add_enabled(!self.eng.is_running() && n_queued == 0, egui::Button::new("Clear finished items")).clicked() {
                 self.eng.clear_finished();
@@ -334,6 +395,12 @@ impl eframe::App for App {
             egui::CollapsingHeader::new("Settings").show(ui, |ui| {
                 let c = &mut self.cfg.cfg;
                 changed |= ui.checkbox(&mut c.dark_mode, "Dark theme").changed();
+                changed |= ui.checkbox(&mut c.high_contrast, "High contrast controls").changed();
+                changed |= ui.checkbox(&mut c.compact_mode, "Compact layout").changed();
+                ui.horizontal(|ui| {
+                    ui.label("Text scale");
+                    changed |= ui.add(egui::Slider::new(&mut c.font_scale, 0.8..=1.5).step_by(0.1)).changed();
+                });
                 changed |= ui.checkbox(&mut c.compress, "Compressed mode (tar + zstd per folder)").changed();
                 changed |= ui.checkbox(&mut c.organize, "Put each file inside its source folder name").changed();
                 changed |= ui.checkbox(&mut c.filter, "Ignore .ico .jpg .png desktop.ini thumbs.db").changed();
@@ -431,13 +498,45 @@ impl eframe::App for App {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Queue");
-                ui.add(egui::TextEdit::singleline(&mut self.queue_search).hint_text("Filter by path…").desired_width(220.0));
+                let search = ui.add(egui::TextEdit::singleline(&mut self.queue_search).hint_text("Filter by path or source…").desired_width(220.0));
+                if focus_queue_search { search.request_focus(); }
+                search.on_hover_text("Ctrl+F focuses this filter; Escape clears it.");
+                egui::ComboBox::from_id_salt("queue-sort").selected_text(["Name", "Largest", "Smallest", "Status"][self.queue_sort.min(3)]).show_ui(ui, |ui| {
+                    for (index, label) in ["Name", "Largest", "Smallest", "Status"].iter().enumerate() {
+                        ui.selectable_value(&mut self.queue_sort, index, *label);
+                    }
+                });
             });
             let query = self.queue_search.to_lowercase();
             let mut skip = None;
             let mut remove = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (index, it) in sh.items.lock().unwrap().iter().enumerate().filter(|(_, it)| query.is_empty() || it.rel.to_string_lossy().to_lowercase().contains(&query)) {
+                let items = sh.items.lock().unwrap();
+                let mut indices: Vec<usize> = (0..items.len())
+                    .filter(|&index| query.is_empty()
+                        || items[index].rel.to_string_lossy().to_lowercase().contains(&query)
+                        || items[index].src.to_string_lossy().to_lowercase().contains(&query))
+                    .collect();
+                indices.sort_by(|&left, &right| {
+                    let source_left = items[left].src.parent().unwrap_or(&items[left].src).to_string_lossy();
+                    let source_right = items[right].src.parent().unwrap_or(&items[right].src).to_string_lossy();
+                    natural_cmp(&source_left, &source_right).then_with(|| match self.queue_sort {
+                        1 => items[right].size.cmp(&items[left].size),
+                        2 => items[left].size.cmp(&items[right].size),
+                        3 => format!("{:?}", items[left].state).cmp(&format!("{:?}", items[right].state)),
+                        _ => natural_cmp(&items[left].rel.to_string_lossy(), &items[right].rel.to_string_lossy()),
+                    })
+                });
+                ui.label(format!("Showing {} of {} queue entries", indices.len(), items.len()));
+                let mut last_source = String::new();
+                for index in indices {
+                    let it = &items[index];
+                    let source_folder = it.src.parent().unwrap_or(&it.src).display().to_string();
+                    if source_folder != last_source {
+                        ui.separator();
+                        ui.label(format!("From: {source_folder}"));
+                        last_source = source_folder;
+                    }
                     ui.horizontal(|ui| {
                         let s = match &it.state {
                             State::Queued => "queued".to_string(),
@@ -448,8 +547,25 @@ impl eframe::App for App {
                             State::Removed => "removed".into(),
                             State::Failed(e) => format!("failed: {e}"),
                         };
-                        ui.label(format!("[{s}] {} ({})", it.rel.display(), format_bytes(it.size))).on_hover_text(format!("Source: {}", it.src.display()));
-                        if it.state == State::Queued && ui.small_button("Remove").clicked() {
+                        let state_color = match &it.state {
+                            State::Done => egui::Color32::from_rgb(40, 170, 90),
+                            State::Failed(_) => egui::Color32::from_rgb(220, 70, 60),
+                            State::Copying => egui::Color32::from_rgb(70, 140, 230),
+                            State::Canceled | State::Skipped => egui::Color32::from_rgb(210, 160, 40),
+                            _ => ui.visuals().text_color(),
+                        };
+                        ui.colored_label(state_color, format!("[{s}] {} ({})", it.rel.display(), format_bytes(it.size)))
+                            .on_hover_text(format!("Source: {}", it.src.display()));
+                        if ui.small_button("Copy source").on_hover_text("Copy the full source path").clicked() {
+                            ctx.copy_text(it.src.display().to_string());
+                        }
+                        if let State::Failed(error) = &it.state {
+                            egui::CollapsingHeader::new("Error details").show(ui, |ui| {
+                                ui.label(error);
+                                if ui.small_button("Copy error").clicked() { ctx.copy_text(error.clone()); }
+                            });
+                        }
+                        if it.state == State::Queued && ui.small_button("Remove").on_hover_text("Remove this item without copying it").clicked() {
                             remove = Some(index);
                         }
                         if it.state == State::Queued && ui.small_button("Skip folder").clicked() {
@@ -465,6 +581,42 @@ impl eframe::App for App {
                 self.eng.skip_folder(&f);
             }
         });
+        if self.dest != destination_before_ui {
+            let has_queued = sh.items.lock().unwrap().iter().any(|item| item.state == State::Queued);
+            if has_queued {
+                self.pending_destination = Some(self.dest.clone());
+                self.dest = destination_before_ui;
+            }
+        }
+        if let Some(destination) = self.pending_destination.clone() {
+            egui::Window::new("Change destination?").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label("Queued items are organized relative to their destination. Keep the current target or apply the new target to the pending queue?");
+                ui.horizontal(|ui| {
+                    if ui.button("Use new target").clicked() {
+                        self.dest = destination;
+                        self.pending_destination = None;
+                        self.checked_target.clear();
+                        self.available_space = None;
+                        self.target_check.clear();
+                    }
+                    if ui.button("Keep current target").clicked() { self.pending_destination = None; }
+                });
+            });
+        }
+        if self.confirm_cancel {
+            egui::Window::new("Cancel transfers?").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label("Active writes will stop at the next safe checkpoint. Completed files remain intact.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel transfers").clicked() {
+                        self.eng.cancel_all();
+                        sh.paused.store(false, Relaxed);
+                        self.started = false;
+                        self.confirm_cancel = false;
+                    }
+                    if ui.button("Continue transfers").clicked() { self.confirm_cancel = false; }
+                });
+            });
+        }
         let pending = sh.pending.lock().unwrap().clone();
         if let Some(name) = pending {
             egui::Window::new("File already exists").collapsible(false).show(ctx, |ui| {
@@ -481,5 +633,18 @@ impl eframe::App for App {
             });
         }
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural_cmp;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn natural_sort_orders_numbers_by_value_not_lexically() {
+        assert_eq!(natural_cmp("Episode 2.mkv", "episode 10.mkv"), Ordering::Less);
+        assert_eq!(natural_cmp("File 010", "file 10"), Ordering::Equal);
+        assert_eq!(natural_cmp("Alpha", "beta"), Ordering::Less);
     }
 }

@@ -40,6 +40,9 @@ pub struct Cfg {
     pub min_size_bytes: u64,
     pub max_size_bytes: u64,
     pub dark_mode: bool,
+    pub high_contrast: bool,
+    pub compact_mode: bool,
+    pub font_scale: f32,
 }
 
 impl Default for Cfg {
@@ -57,6 +60,9 @@ impl Default for Cfg {
             min_size_bytes: 0,
             max_size_bytes: 0,
             dark_mode: true,
+            high_contrast: false,
+            compact_mode: false,
+            font_scale: 1.0,
         }
     }
 }

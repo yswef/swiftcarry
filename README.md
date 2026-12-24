@@ -17,6 +17,8 @@ Ultra-light portable Windows file copier for LAN and internet cafes. Single `.ex
 ## Features
 - Queue with dynamic adds, explicit start, path search, per-item removal, skip-folder, pause, resume, cancel and retry for failed/canceled items.
 - Extension and minimum/maximum size filters, plus case-insensitive duplicate destination detection.
+- Queue search includes source paths; entries are naturally sorted and grouped by source folder, with size/status sort options and copyable source/error details.
+- High-contrast and compact layouts, adjustable text scale, first-run safety guidance, cancel/destination-change confirmations, and elapsed-time summary.
 - Safe resume through `.part` files; conflict dialog with apply-to-all and archive/package conflict policies.
 - USB flash targets with parallel copies; phone targets (`mtp:Device`) as a single queue.
 - Compressed mode: `folder.tar.zst` plus a manifest for the phone app.
