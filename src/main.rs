@@ -121,7 +121,11 @@ impl eframe::App for App {
             self.refresh_mtp();
         }
         let cancel_queued = ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C));
-        if cancel_queued { self.eng.cancel_queued(); }
+        if cancel_queued {
+            self.eng.cancel_all();
+            self.started = false;
+            self.eng.sh.paused.store(false, Relaxed);
+        }
         if !self.checked_target.is_empty() && self.checked_target != self.dest {
             self.checked_target.clear();
             self.available_space = None;
@@ -231,8 +235,16 @@ impl eframe::App for App {
                         }
                     }
                 }
-                if !self.started && ui.button("Start transfers").clicked() {
+                if !self.started && ui.add_enabled(!self.eng.is_running(), egui::Button::new("Start transfers")).clicked() {
+                    sh.cancelled.store(false, Relaxed);
                     self.started = true;
+                }
+                let retryable = sh.items.lock().unwrap().iter().any(|item| matches!(&item.state, State::Failed(_) | State::Canceled));
+                if !self.started && retryable && ui.add_enabled(!self.eng.is_running(), egui::Button::new("Retry incomplete")).clicked() {
+                    if self.eng.retry_incomplete() > 0 {
+                        sh.paused.store(false, Relaxed);
+                        self.started = true;
+                    }
                 }
                 if self.started {
                     let paused = sh.paused.load(Relaxed);
@@ -240,10 +252,12 @@ impl eframe::App for App {
                         sh.paused.store(!paused, Relaxed);
                     }
                 }
-                if ui.button("Cancel queued").clicked() {
-                    self.eng.cancel_queued();
+                if ui.button("Cancel transfers").clicked() {
+                    self.eng.cancel_all();
+                    sh.paused.store(false, Relaxed);
+                    self.started = false;
                 }
-                ui.label("Drop files · Ctrl+V paste · Ctrl+O add · F5 refresh");
+                ui.label("Drop files · Ctrl+V paste · Ctrl+O add · F5 refresh · Ctrl+Shift+C cancel");
             });
 
             let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
@@ -251,11 +265,12 @@ impl eframe::App for App {
             if self.available_space.is_some_and(|free| total.saturating_sub(done) > free) {
                 ui.colored_label(egui::Color32::from_rgb(230, 70, 60), format!("Warning: queued source data is about {} (uncompressed estimate); target has only {} free.", format_bytes(total.saturating_sub(done)), format_bytes(self.available_space.unwrap_or_default())));
             }
-            let (n_done, n_skipped, n_removed, n_queued, n_all, n_failed, n_active) = {
+            let (n_done, n_skipped, n_canceled, n_removed, n_queued, n_all, n_failed, n_active) = {
                 let it = sh.items.lock().unwrap();
                 (
                     it.iter().filter(|i| i.state == State::Done).count(),
                     it.iter().filter(|i| i.state == State::Skipped).count(),
+                    it.iter().filter(|i| i.state == State::Canceled).count(),
                     it.iter().filter(|i| i.state == State::Removed).count(),
                     it.iter().filter(|i| i.state == State::Queued).count(),
                     it.len(),
@@ -264,9 +279,12 @@ impl eframe::App for App {
                 )
             };
             let eta = if self.speed > 0.1 { (total.saturating_sub(done) as f64 / 1048576.0 / self.speed) as u64 } else { 0 };
-            ui.label(format!("{:.1} MB/s | ETA {}:{:02} | {}/{} done | {} skipped | {} removed | {} queued | {} active | {} failed", self.speed, eta / 60, eta % 60, n_done, n_all, n_skipped, n_removed, n_queued, n_active, n_failed));
+            ui.label(format!("{:.1} MB/s | ETA {}:{:02} | {}/{} done | {} skipped | {} canceled | {} removed | {} queued | {} active | {} failed", self.speed, eta / 60, eta % 60, n_done, n_all, n_skipped, n_canceled, n_removed, n_queued, n_active, n_failed));
             if n_all > 0 && n_queued == 0 && n_active == 0 {
-                ui.label(format!("Queue settled: {} completed, {} skipped, {} removed, {} failed.", n_done, n_skipped, n_removed, n_failed));
+                ui.label(format!("Queue settled: {} completed, {} skipped, {} canceled, {} removed, {} failed.", n_done, n_skipped, n_canceled, n_removed, n_failed));
+            }
+            if n_done + n_skipped + n_canceled + n_removed > 0 && ui.add_enabled(!self.eng.is_running() && n_queued == 0, egui::Button::new("Clear finished items")).clicked() {
+                self.eng.clear_finished();
             }
             if n_all == 0 {
                 ui.label("Your queue is empty. Add files or a folder, or drag items into this window.");
@@ -426,6 +444,7 @@ impl eframe::App for App {
                             State::Copying => "copying".into(),
                             State::Done => "done".into(),
                             State::Skipped => "skipped".into(),
+                            State::Canceled => "canceled".into(),
                             State::Removed => "removed".into(),
                             State::Failed(e) => format!("failed: {e}"),
                         };
