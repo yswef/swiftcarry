@@ -8,10 +8,16 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc, aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Compile and run tests
         shell: pwsh
@@ -24,11 +30,32 @@ jobs:
             Write-Output "::error title=Cargo test diagnostics::$tail"
             exit $result
           }
-      - name: Build release executable
-        run: cargo build --release
-      - name: Save executable for testing
+      - name: Build x64 release executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Check 32-bit Windows target
+        run: cargo check --target i686-pc-windows-msvc
+      - name: Check Windows ARM64 target
+        run: cargo check --target aarch64-pc-windows-msvc
+      - name: Save x64 executable for testing
         uses: actions/upload-artifact@v4
         with:
-          name: SwiftCarry-windows-x64
-          path: target/release/swiftcarry.exe
+          name: SwiftCarry-windows-x64-${{ matrix.os }}
+          path: target/x86_64-pc-windows-msvc/release/swiftcarry.exe
+          if-no-files-found: error
+      - name: Build experimental Windows 7 subsystem candidate
+        shell: pwsh
+        run: |
+          cargo rustc --release --target x86_64-pc-windows-msvc --bin swiftcarry -- -C link-arg=/SUBSYSTEM:WINDOWS,6.01
+          Copy-Item target/x86_64-pc-windows-msvc/release/swiftcarry.exe SwiftCarry-win7-experimental.exe
+          $bytes = [IO.File]::ReadAllBytes('SwiftCarry-win7-experimental.exe')
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $optional = $pe + 24
+          $major = [BitConverter]::ToUInt16($bytes, $optional + 48)
+          $minor = [BitConverter]::ToUInt16($bytes, $optional + 50)
+          if ($major -ne 6 -or $minor -ne 1) { throw "Expected Windows 7 subsystem version 6.1, found $major.$minor" }
+      - name: Save experimental Windows 7 candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwiftCarry-win7-experimental-${{ matrix.os }}
+          path: SwiftCarry-win7-experimental.exe
           if-no-files-found: error

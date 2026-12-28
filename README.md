@@ -2,7 +2,7 @@
 
 Ultra-light portable Windows file copier for LAN and internet cafes. Single `.exe`, no installer, no admin rights.
 
-**Windows compatibility:** the Windows release build selects getrandom's `windows_legacy` backend (`RtlGenRandom`) so it does not import the `ProcessPrng` entry point that is missing from older Windows 10 installations. Windows 10 should therefore launch without requiring the May 2019 update solely for this RNG API. Do not copy DLLs from another PC; if the error remains on a rebuilt release, check that the distributed executable came from the latest Windows workflow and repair Windows system files.
+**Windows compatibility:** the intended desktop baseline is Windows 10 and Windows 11 (x64), but this is not a claim of runtime certification on every Windows release. CI runs tests/builds on Windows Server 2022 and the current hosted Windows runner, and compile-checks x86, x64, and ARM64 MSVC targets. Only x64 currently produces a distributable executable; x86 and ARM64 are build-checked, not runtime-certified. A separate CI-only experimental x64 executable is linked with a Windows 7 (6.1) subsystem version for manual compatibility testing; this checks the PE subsystem marker, not its imported API set or actual runtime behavior. Windows 7/8 and Windows on ARM runtime behavior are therefore still not guaranteed. Windows builds select getrandom's `windows_legacy` backend (`RtlGenRandom`) to avoid importing `ProcessPrng`, which is missing from older Windows 10 installations. Do not copy DLLs from another PC; if a Windows 10 machine still reports a missing system entry point, verify the executable is from the latest workflow and repair Windows system files.
 
 ## Repository settings
 
@@ -15,12 +15,15 @@ Ultra-light portable Windows file copier for LAN and internet cafes. Single `.ex
 | Initialize with | Nothing: no README, no .gitignore, no license (the deploy script pushes the first commit) |
 
 ## Features
-- Queue with dynamic adds, skip-folder, pause, resume and cancel.
-- Safe resume through `.part` files; conflict dialog with apply-to-all.
+- Queue with dynamic adds, explicit start, path search, per-item removal, skip-folder, pause, resume, cancel and retry for failed/canceled items.
+- Extension and minimum/maximum size filters, plus case-insensitive duplicate destination detection.
+- Queue search includes source paths; entries are naturally sorted and grouped by source folder, with size/status sort options and copyable source/error details.
+- High-contrast and compact layouts, adjustable text scale, first-run safety guidance, cancel/destination-change confirmations, and elapsed-time summary.
+- Safe resume through `.part` files; conflict dialog with apply-to-all and archive/package conflict policies.
 - USB flash targets with parallel copies; phone targets (`mtp:Device`) as a single queue.
 - Compressed mode: `folder.tar.zst` plus a manifest for the phone app.
 - Series-aware organizing and junk filtering (`.ico .jpg .png desktop.ini thumbs.db`).
-- Game packages: drop a game shortcut (`.lnk`) to produce a `.scpkg` holding the install folder, saves and a relocation manifest. "Restore game package" reinstalls it into any folder, rewrites old paths in config files and recreates the desktop shortcut.
+- Game packages: drop a game shortcut (`.lnk`) to produce a `.scpkg` holding the install folder, saves and a relocation manifest. Restore validates archive paths, stages the install tree, refuses to overwrite existing save files or install folders, rewrites eligible config paths and recreates the desktop shortcut.
 - Session timer that warns when the copy will not finish before your paid time ends.
 - Developer mode (PIN `2580`, change it in `settings.json`): port benchmark and environment report.
 
@@ -38,5 +41,5 @@ If Windows reports `0x80071AC3` (the volume is dirty), SwiftCarry will preserve 
 
 ## Limits
 - Phone transfer and game shortcuts use the Windows shell through PowerShell; if the cafe blocks PowerShell they are unavailable.
-- Phone progress is per file. Existing files on the phone are skipped.
+- Phone progress is per file. Existing files on the phone are skipped. Cancel may take effect after the current phone-side shell copy returns.
 - Steam and URL shortcuts, registry entries and DRM are not handled by game packages.
