@@ -2,7 +2,7 @@
 
 Ultra-light portable Windows file copier for LAN and internet cafes. Single `.exe`, no installer, no admin rights.
 
-**Windows compatibility:** the Windows release build selects getrandom's `windows_legacy` backend (`RtlGenRandom`) so it does not import the `ProcessPrng` entry point that is missing from older Windows 10 installations. Windows 10 should therefore launch without requiring the May 2019 update solely for this RNG API. Do not copy DLLs from another PC; if the error remains on a rebuilt release, check that the distributed executable came from the latest Windows workflow and repair Windows system files.
+**Windows compatibility:** the supported desktop baseline is Windows 10 and Windows 11. The Windows workflow runs tests/builds on Windows Server 2022 and the current Windows runner, and compile-checks x86, x64, and ARM64 MSVC targets. Only x64 currently produces a distributable executable; x86 and ARM64 are build-checked, not runtime-certified. Windows 7/8, Windows on ARM runtime behavior, and Windows editions outside that baseline are not currently guaranteed. Windows builds select getrandom's `windows_legacy` backend (`RtlGenRandom`) to avoid importing `ProcessPrng`, which is missing from older Windows 10 installations. Do not copy DLLs from another PC; if a Windows 10 machine still reports a missing system entry point, verify the executable is from the latest workflow and repair Windows system files.
 
 ## Repository settings
 
